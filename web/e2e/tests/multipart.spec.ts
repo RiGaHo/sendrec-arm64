@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { expect, test } from "@playwright/test";
 import { getAccessToken, loginAsSecondUser, loginViaAPI } from "../helpers/auth";
-import { queryRows } from "../helpers/db";
+import { query, queryRows } from "../helpers/db";
 
 const PART_SIZE = 64 * 1024 * 1024;
 const TOTAL_SIZE = 104 * 1024 * 1024 + 17;
@@ -135,7 +135,28 @@ test("an unfinished multipart webcam blocks finalization and is purged on cancel
     expect(main).toBe(200);
     const signed = await page.request.post(`${videoAPI}/multipart/webcam/part`, { headers, data: { number: 2 } });
     expect(signed.status()).toBe(200);
-    const { uploadUrl } = await signed.json();
+    const abandoned = (await signed.json()).uploadUrl as string;
+
+    // Reproduce the durable state left when Garage creates the session but
+    // the app stops before committing its upload ID.
+    await query(
+      "UPDATE video_upload_objects SET upload_id = NULL, state = 'pending' WHERE video_id = $1 AND role = 'webcam'",
+      [plan.id],
+    );
+    const recovered = await page.request.post(`${videoAPI}/multipart/webcam/part`, {
+      headers, data: { number: 2 },
+    });
+    expect(recovered.status()).toBe(200);
+    const { uploadUrl } = await recovered.json();
+    expect(new URL(uploadUrl).searchParams.get("uploadId")).not.toBe(new URL(abandoned).searchParams.get("uploadId"));
+    expect((await fetch(abandoned, { method: "PUT", body: "x" })).status).toBe(404);
+
+    const webcamTail = await page.evaluate(async (url) => {
+      const result = await fetch(url, { method: "PUT", body: new Blob(["x"]), credentials: "omit" });
+      return { status: result.status, etag: result.headers.get("ETag") };
+    }, uploadUrl as string);
+    expect(webcamTail.status).toBe(200);
+    expect(webcamTail.etag).toBeTruthy();
 
     expect((await page.request.patch(videoAPI, { headers, data: { status: "ready" } })).status()).toBe(400);
     expect((await page.request.delete(abortPath, { headers })).status()).toBe(204);
