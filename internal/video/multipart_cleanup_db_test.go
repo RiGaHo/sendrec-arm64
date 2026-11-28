@@ -37,6 +37,9 @@ func TestDetachedUploadsRetireCompletedObjectsAfterCascade_DB(t *testing.T) {
 		VALUES ($1, 'main', $2, 'video/mp4', 67108864, 67108864, 'complete'),
 		       ($1, 'webcam', $3, 'video/webm', 42, NULL, 'pending')`, id, mainKey, webcamKey)
 
+	// Account deletion removes the auto-created notification preferences before
+	// deleting the user. Leave the video in place to exercise its FK cascade.
+	mustExec(t, pool, `DELETE FROM notification_preferences WHERE user_id = $1`, userID)
 	mustExec(t, pool, `DELETE FROM users WHERE id = $1`, userID)
 	if exists(t, pool, `SELECT 1 FROM videos WHERE id = $1`, id) {
 		t.Fatal("video should be cascade deleted")
