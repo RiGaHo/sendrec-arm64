@@ -75,7 +75,10 @@ test("Garage accepts browser multipart uploads with CORS and preserves the bytes
       "SELECT state FROM video_upload_objects WHERE video_id = $1 AND role = 'main'", [plan.id],
     );
     expect(objects).toEqual([{ state: "complete" }]);
-    expect((await page.request.patch(videoAPI, { headers, data: { status: "ready" } })).status()).toBe(204);
+    const finalized = await Promise.all([1, 2].map(() =>
+      page.request.patch(videoAPI, { headers, data: { status: "ready" } }),
+    ));
+    expect(finalized.map((response) => response.status())).toEqual([204, 204]);
 
     const download = await page.request.get(`${videoAPI}/download`, { headers });
     expect(download.status()).toBe(200);

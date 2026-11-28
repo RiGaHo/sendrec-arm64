@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/sendrec/sendrec/internal/auth"
 	"github.com/sendrec/sendrec/internal/storage"
 )
 
@@ -85,8 +86,10 @@ func (h *Handler) verifyUploadPlan(ctx context.Context, videoID string) error {
 		return nil
 	}
 	rows, err := h.db.Query(ctx, `
-		SELECT object_key, content_type, size_bytes, part_size_bytes, state
-		FROM video_upload_objects WHERE video_id = $1`, videoID)
+		SELECT o.object_key, o.content_type, o.size_bytes, o.part_size_bytes, o.state,
+		       v.organization_id IS NOT DISTINCT FROM NULLIF($2, '')::uuid
+		FROM video_upload_objects o JOIN videos v ON v.id = o.video_id
+		WHERE o.video_id = $1`, videoID, auth.OrgIDFromContext(ctx))
 	if err != nil {
 		return err
 	}
@@ -94,8 +97,12 @@ func (h *Handler) verifyUploadPlan(ctx context.Context, videoID string) error {
 	for rows.Next() {
 		var object uploadObject
 		var state string
-		if err := rows.Scan(&object.key, &object.contentType, &object.size, &object.partSize, &state); err != nil {
+		var inOrganization bool
+		if err := rows.Scan(&object.key, &object.contentType, &object.size, &object.partSize, &state, &inOrganization); err != nil {
 			return err
+		}
+		if !inOrganization {
+			return fmt.Errorf("upload plan belongs to another organization context")
 		}
 		if state == "aborted" || (object.partSize != nil && state != "complete") {
 			return fmt.Errorf("planned upload is incomplete")
@@ -109,4 +116,22 @@ func (h *Handler) verifyUploadPlan(ctx context.Context, videoID string) error {
 		}
 	}
 	return rows.Err()
+}
+
+// plannedUploadFinalized recognizes a retry after the conditional status update
+// already won. Legacy updates retain their existing response contract.
+func (h *Handler) plannedUploadFinalized(ctx context.Context, videoID, userID string) bool {
+	if _, ok := h.storage.(interface{ UploadPartSize() int64 }); !ok {
+		return false
+	}
+	var finalized bool
+	err := h.db.QueryRow(ctx, `
+		SELECT EXISTS (
+		    SELECT 1 FROM videos v
+		    WHERE v.id = $1 AND v.user_id = $2
+		      AND v.organization_id IS NOT DISTINCT FROM NULLIF($3, '')::uuid
+		      AND v.status IN ('ready', 'processing')
+		      AND EXISTS (SELECT 1 FROM video_upload_objects o WHERE o.video_id = v.id)
+		)`, videoID, userID, auth.OrgIDFromContext(ctx)).Scan(&finalized)
+	return err == nil && finalized
 }

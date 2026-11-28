@@ -3,12 +3,14 @@ package video
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 	"github.com/sendrec/sendrec/internal/auth"
 	"github.com/sendrec/sendrec/internal/httputil"
 	"github.com/sendrec/sendrec/internal/organization"
@@ -377,6 +379,10 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 			videoID, userID,
 		).Scan(&fileKey, &fileSize, &shareToken, &webcamKey, &expectedContentType, &duration)
 		if err != nil {
+			if req.Title == "" && errors.Is(err, pgx.ErrNoRows) && h.plannedUploadFinalized(r.Context(), videoID, userID) {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			httputil.WriteError(w, http.StatusNotFound, "video not found")
 			return
 		}
@@ -426,6 +432,10 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if tag.RowsAffected() == 0 {
+			if req.Title == "" && h.plannedUploadFinalized(r.Context(), videoID, userID) {
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
 			httputil.WriteError(w, http.StatusNotFound, "video not found")
 			return
 		}
