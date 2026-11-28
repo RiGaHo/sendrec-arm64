@@ -18,6 +18,7 @@ import (
 )
 
 type createRequest struct {
+	Multipart         bool   `json:"multipart,omitempty"`
 	Title             string `json:"title"`
 	Duration          int    `json:"duration"`
 	FileSize          int64  `json:"fileSize"`
@@ -27,6 +28,8 @@ type createRequest struct {
 }
 
 type createResponse struct {
+	PartSize        *int64 `json:"partSize,omitempty"`
+	WebcamPartSize  *int64 `json:"webcamPartSize,omitempty"`
 	ID              string `json:"id"`
 	UploadURL       string `json:"uploadUrl"`
 	ShareToken      string `json:"shareToken"`
@@ -39,6 +42,7 @@ type updateRequest struct {
 }
 
 type uploadRequest struct {
+	Multipart   bool   `json:"multipart,omitempty"`
 	Title       string `json:"title"`
 	FileSize    int64  `json:"fileSize"`
 	ContentType string `json:"contentType"`
@@ -147,6 +151,35 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		orgIDArg = &orgID
 	}
 
+	if req.Multipart {
+		main, err := h.planUploadObject(fileKey, contentType, req.FileSize)
+		if err != nil {
+			httputil.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		var webcam *uploadObject
+		if webcamKey != nil {
+			if webcamContentType != "video/webm" && webcamContentType != "video/mp4" {
+				httputil.WriteError(w, http.StatusBadRequest, "unsupported webcam content type")
+				return
+			}
+			object, err := h.planUploadObject(*webcamKey, webcamContentType, req.WebcamFileSize)
+			if err != nil {
+				httputil.WriteError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			webcam = &object
+		}
+		response, err := h.createPlannedVideo(r.Context(), userID, orgIDArg, title, req.Duration, shareToken, main, webcam)
+		if err != nil {
+			httputil.WriteError(w, http.StatusInternalServerError, "failed to create upload plan")
+			return
+		}
+		h.dispatchCreatedVideo(userID, response.ID, title)
+		httputil.WriteJSON(w, http.StatusCreated, response)
+		return
+	}
+
 	var videoID string
 	err = h.db.QueryRow(r.Context(),
 		`INSERT INTO videos (user_id, organization_id, title, duration, file_size, file_key, share_token, webcam_key, content_type)
@@ -158,15 +191,7 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	h.dispatchWebhook(userID, webhook.Event{
-		Name:      "video.created",
-		Timestamp: time.Now().UTC(),
-		Data: map[string]any{
-			"videoId":   videoID,
-			"title":     title,
-			"createdAt": time.Now().UTC().Format(time.RFC3339),
-		},
-	})
+	h.dispatchCreatedVideo(userID, videoID, title)
 
 	uploadURL, err := h.storage.GenerateUploadURL(r.Context(), fileKey, contentType, req.FileSize, 30*time.Minute)
 	if err != nil {
@@ -190,6 +215,18 @@ func (h *Handler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	httputil.WriteJSON(w, http.StatusCreated, resp)
+}
+
+func (h *Handler) dispatchCreatedVideo(userID, videoID, title string) {
+	h.dispatchWebhook(userID, webhook.Event{
+		Name:      "video.created",
+		Timestamp: time.Now().UTC(),
+		Data: map[string]any{
+			"videoId":   videoID,
+			"title":     title,
+			"createdAt": time.Now().UTC().Format(time.RFC3339),
+		},
+	})
 }
 
 func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
@@ -266,6 +303,21 @@ func (h *Handler) Upload(w http.ResponseWriter, r *http.Request) {
 	var orgIDArg *string
 	if orgID != "" {
 		orgIDArg = &orgID
+	}
+
+	if req.Multipart {
+		main, err := h.planUploadObject(fileKey, req.ContentType, req.FileSize)
+		if err != nil {
+			httputil.WriteError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		response, err := h.createPlannedVideo(r.Context(), userID, orgIDArg, title, 0, shareToken, main, nil)
+		if err != nil {
+			httputil.WriteError(w, http.StatusInternalServerError, "failed to create upload plan")
+			return
+		}
+		httputil.WriteJSON(w, http.StatusCreated, response)
+		return
 	}
 
 	var videoID string
@@ -348,6 +400,12 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 		if contentType != expectedContentType {
 			slog.Warn("finalize: uploaded file invalid type", "video_id", videoID, "expected", expectedContentType, "actual", contentType)
 			httputil.WriteError(w, http.StatusBadRequest, "uploaded file invalid type")
+			return
+		}
+
+		if err := h.verifyUploadPlan(r.Context(), videoID); err != nil {
+			slog.Warn("finalize: upload plan verification failed", "video_id", videoID, "error", err)
+			httputil.WriteError(w, http.StatusBadRequest, "uploaded objects do not match the upload plan")
 			return
 		}
 
