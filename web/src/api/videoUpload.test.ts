@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from "vitest";
+import { MockXHR } from "../test-utils/mockXHR";
 import { ApiError, apiFetch } from "./client";
 import { finalizeVideoUpload, uploadVideoObject } from "./videoUpload";
 
@@ -15,18 +16,11 @@ afterEach(() => {
 it("re-signs only the failed webcam part and completes with opaque ETags", async () => {
   const sizes: number[] = [];
   const progress: number[] = [];
-  class TestXHR {
-    upload: { onprogress?: (event: { loaded: number }) => void } = {};
-    onload?: () => void;
-    onloadend?: () => void;
-    status = 200;
-    open() {}
-    send(blob: Blob) {
+  class TestXHR extends MockXHR {
+    protected transmit(blob: Blob) {
       sizes.push(blob.size);
-      this.upload.onprogress?.({ loaded: blob.size });
       if (sizes.length === 2) this.status = 403;
-      this.onload?.();
-      this.onloadend?.();
+      super.transmit(blob);
     }
     getResponseHeader() {
       return `"opaque-${sizes.length}"`;
@@ -75,4 +69,44 @@ it("retries a lost status PATCH without issuing a delete and stops on a permanen
   expect(request.mock.calls.map(([path, options]) => [path, options?.method])).toEqual([
     ["/api/videos/v", "PATCH"], ["/api/videos/v", "PATCH"], ["/api/videos/v", "PATCH"],
   ]);
+});
+
+it.each(["load", "error", "abort"] as const)("ends a %s transfer before a later cancellation can reach the XHR again", async (event) => {
+  const controller = new AbortController();
+  const reason = new Error("user canceled");
+  let xhr!: PendingXHR;
+  class PendingXHR extends MockXHR {
+    constructor() {
+      super();
+      xhr = this;
+    }
+    protected transmit() {}
+    complete(event: "load" | "error") {
+      this.finish(event);
+    }
+  }
+  vi.stubGlobal("XMLHttpRequest", PendingXHR);
+  const transfer = uploadVideoObject(
+    { id: "v", shareToken: "share", uploadUrl: "https://storage.example.test/put" },
+    "main", new Blob(["video"]), "video/webm", vi.fn(), controller.signal, vi.fn(),
+  );
+  const steps: string[] = [];
+  const handler = xhr[`on${event}`];
+  const loadend = xhr.onloadend;
+  xhr[`on${event}`] = () => { steps.push(event); handler?.(); };
+  xhr.onloadend = () => { steps.push("loadend"); loadend?.(); };
+
+  if (event === "abort") {
+    controller.abort(reason);
+    await expect(transfer).rejects.toBe(reason);
+    xhr.complete("load");
+  } else {
+    xhr.complete(event);
+    if (event === "error") await expect(transfer).rejects.toThrow("Upload failed");
+    else await expect(transfer).resolves.toBeUndefined();
+    controller.abort(reason);
+  }
+
+  expect(steps).toEqual([event, "loadend"]);
+  expect(xhr.abort).toHaveBeenCalledTimes(event === "abort" ? 1 : 0);
 });

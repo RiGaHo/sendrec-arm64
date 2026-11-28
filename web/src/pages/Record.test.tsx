@@ -4,6 +4,7 @@ import { act } from "react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { Record } from "./Record";
+import { MockXHR } from "../test-utils/mockXHR";
 import { expectNoA11yViolations } from "../test-utils/a11y";
 
 const mockApiFetch = vi.fn();
@@ -52,21 +53,6 @@ vi.mock("../components/CameraRecorder", () => ({
 vi.mock("./Upload", () => ({
   Upload: () => <div data-testid="upload-component">Mock Upload</div>,
 }));
-
-class MockXHR {
-  status = 200;
-  open = vi.fn();
-  setRequestHeader = vi.fn();
-  send = vi.fn().mockImplementation(function (this: MockXHR) {
-    if (this.upload?.onprogress) {
-      this.upload.onprogress({ lengthComputable: true, loaded: 100, total: 100 } as ProgressEvent);
-    }
-    if (this.onload) this.onload();
-  });
-  upload: { onprogress: ((e: ProgressEvent) => void) | null } = { onprogress: null };
-  onload: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-}
 
 function renderRecord() {
   return render(
@@ -678,9 +664,6 @@ describe("Record", () => {
     // Override XHR to simulate failure (status 500)
     class FailingXHR extends MockXHR {
       status = 500;
-      send = vi.fn().mockImplementation(function (this: FailingXHR) {
-        if (this.onload) this.onload();
-      });
     }
     globalThis.XMLHttpRequest = FailingXHR as unknown as typeof XMLHttpRequest;
 
@@ -715,9 +698,6 @@ describe("Record", () => {
   it("shows try again button on error", async () => {
     class FailingXHR extends MockXHR {
       status = 500;
-      send = vi.fn().mockImplementation(function (this: FailingXHR) {
-        if (this.onload) this.onload();
-      });
     }
     globalThis.XMLHttpRequest = FailingXHR as unknown as typeof XMLHttpRequest;
 
@@ -755,9 +735,6 @@ describe("Record", () => {
 
     class FailingXHR extends MockXHR {
       status = 500;
-      send = vi.fn().mockImplementation(function (this: FailingXHR) {
-        if (this.onload) this.onload();
-      });
     }
     globalThis.XMLHttpRequest = FailingXHR as unknown as typeof XMLHttpRequest;
 
@@ -794,15 +771,12 @@ describe("Record", () => {
     await waitFor(() => {
       expect(screen.getByTestId("recorder")).toBeInTheDocument();
     });
-    expect(screen.queryByText("Upload failed")).not.toBeInTheDocument();
+    expect(screen.queryByText(/^Upload failed/)).not.toBeInTheDocument();
   });
 
   it("retains the upload plan on transfer failure", async () => {
     class FailingXHR extends MockXHR {
       status = 500;
-      send = vi.fn().mockImplementation(function (this: FailingXHR) {
-        if (this.onload) this.onload();
-      });
     }
     globalThis.XMLHttpRequest = FailingXHR as unknown as typeof XMLHttpRequest;
 
@@ -1054,20 +1028,10 @@ describe("Record", () => {
     // XHR that fails only for webcam URL (second call)
     let callCount = 0;
     class WebcamFailXHR extends MockXHR {
-      send = vi.fn().mockImplementation(function (this: WebcamFailXHR) {
-        callCount++;
-        if (callCount === 2) {
-          // Second XHR call is the webcam upload
-          this.status = 500;
-          if (this.onload) this.onload();
-        } else {
-          this.status = 200;
-          if (this.upload?.onprogress) {
-            this.upload.onprogress({ lengthComputable: true, loaded: 100, total: 100 } as ProgressEvent);
-          }
-          if (this.onload) this.onload();
-        }
-      });
+      protected transmit(body: Blob) {
+        this.status = ++callCount === 2 ? 500 : 200;
+        super.transmit(body);
+      }
     }
     globalThis.XMLHttpRequest = WebcamFailXHR as unknown as typeof XMLHttpRequest;
 
@@ -1301,12 +1265,12 @@ describe("Record", () => {
     async function failFirstUpload(user: ReturnType<typeof userEvent.setup>) {
       let calls = 0;
       class FlakyXHR extends MockXHR {
-        send = vi.fn().mockImplementation(function (this: FlakyXHR, body: Blob) {
+        protected transmit(body: Blob) {
           calls++;
           sentBodies.push(body);
           this.status = calls === 1 ? 500 : 200;
-          if (this.onload) this.onload();
-        });
+          super.transmit(body);
+        }
       }
       globalThis.XMLHttpRequest = FlakyXHR as unknown as typeof XMLHttpRequest;
       mockApiFetch.mockResolvedValueOnce({ maxVideosPerMonth: 0, maxVideoDurationSeconds: 0, videosUsedThisMonth: 0 });
@@ -1475,20 +1439,14 @@ describe("Record", () => {
     vi.useRealTimers();
   });
 
-  it("shows upload progress bar during upload", async () => {
+  it.each([false, true])("shows upload progress and handles cancellation (%s)", async (cancel) => {
     // Use an XHR that fires progress and stays in uploading state
     let resolveXhr: (() => void) | null = null;
     class SlowXHR extends MockXHR {
-      send = vi.fn().mockImplementation(function (this: SlowXHR) {
-        if (this.upload?.onprogress) {
-          this.upload.onprogress({ lengthComputable: true, loaded: 50, total: 100 } as ProgressEvent);
-        }
-        // Don't call onload immediately — wait for test to check DOM
-        resolveXhr = () => {
-          this.status = 200;
-          if (this.onload) this.onload();
-        };
-      });
+      protected transmit(body: Blob) {
+        this.progress(body.size / 2, body.size);
+        resolveXhr = () => this.finish("load");
+      }
     }
     globalThis.XMLHttpRequest = SlowXHR as unknown as typeof XMLHttpRequest;
 
@@ -1511,7 +1469,7 @@ describe("Record", () => {
 
     mockApiFetch.mockResolvedValueOnce(undefined);
 
-    const blob = new Blob(["video"], { type: "video/webm" });
+    const blob = new Blob(["video!"], { type: "video/webm" });
     await act(async () => {
       capturedOnRecordingComplete!(blob, 30);
     });
@@ -1527,10 +1485,19 @@ describe("Record", () => {
     expect(progressFill).toBeInTheDocument();
     expect(screen.getByText("50%")).toBeInTheDocument();
 
-    // Resolve the XHR so upload completes
-    await act(async () => {
-      resolveXhr!();
-    });
+    if (cancel) {
+      await userEvent.setup().click(screen.getByRole("button", { name: "Cancel upload" }));
+      await waitFor(() => expect(screen.getByText("Upload canceled")).toBeInTheDocument());
+      expect(mockApiFetch).toHaveBeenCalledWith("/api/videos/video-prog/upload", {
+        method: "DELETE", keepalive: true,
+      });
+      expect(mockApiFetch).not.toHaveBeenCalledWith("/api/videos/video-prog", expect.anything());
+    } else {
+      await act(async () => {
+        resolveXhr!();
+      });
+      expect(screen.getByText("Your share link is ready")).toBeInTheDocument();
+    }
   });
 
   it("shows checkmark icon on share card", async () => {

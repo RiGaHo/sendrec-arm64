@@ -3,6 +3,7 @@ import { render, screen, waitFor, fireEvent, act } from "@testing-library/react"
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { Upload } from "./Upload";
+import { MockXHR } from "../test-utils/mockXHR";
 import { expectNoA11yViolations } from "../test-utils/a11y";
 
 const mockApiFetch = vi.fn();
@@ -12,18 +13,10 @@ vi.mock("../api/client", async (original) => ({
   apiFetch: (...args: unknown[]) => mockApiFetch(...args),
 }));
 
-class MockXMLHttpRequest {
-  open = vi.fn();
-  setRequestHeader = vi.fn();
-  status = 200;
-  upload = { onprogress: null as ((e: any) => void) | null };
-  onload: (() => void) | null = null;
-  onerror: (() => void) | null = null;
-  send = vi.fn().mockImplementation(() => {
-    Promise.resolve().then(() => {
-      if (this.onload) this.onload();
-    });
-  });
+class MockXMLHttpRequest extends MockXHR {
+  protected transmit() {
+    queueMicrotask(() => this.finish("load"));
+  }
 }
 
 function renderUpload() {
