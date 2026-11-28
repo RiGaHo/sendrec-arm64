@@ -420,78 +420,101 @@ func (h *Handler) Update(w http.ResponseWriter, r *http.Request) {
 			newStatus = "processing"
 		}
 
-		tag, err := h.db.Exec(r.Context(),
-			`UPDATE videos SET status = $1,
-			     processing_started_at = CASE WHEN $1 = 'processing' THEN now() ELSE NULL END,
-			     updated_at = now()
-			 WHERE id = $2 AND user_id = $3 AND status = 'uploading'`,
-			newStatus, videoID, userID,
-		)
-		if err != nil {
-			httputil.WriteError(w, http.StatusInternalServerError, "failed to update video")
-			return
-		}
-		if tag.RowsAffected() == 0 {
-			if req.Title == "" && h.plannedUploadFinalized(r.Context(), videoID, userID) {
-				w.WriteHeader(http.StatusNoContent)
+		if _, durable := h.storage.(interface{ UploadPartSize() int64 }); durable {
+			var noiseReduction bool
+			if h.noiseReductionFilter != "" {
+				if err := h.db.QueryRow(r.Context(), "SELECT noise_reduction FROM users WHERE id = $1", userID).
+					Scan(&noiseReduction); err != nil {
+					httputil.WriteError(w, http.StatusInternalServerError, "failed to verify processing settings")
+					return
+				}
+			}
+			queued, err := queueUploadFinalization(r.Context(), h.db, videoID, userID, newStatus, noiseReduction)
+			if err != nil {
+				httputil.WriteError(w, http.StatusInternalServerError, "failed to queue upload processing")
 				return
 			}
-			httputil.WriteError(w, http.StatusNotFound, "video not found")
-			return
-		}
-
-		// A webcam video is watchable only once its composite job is done,
-		// and the job sends video.ready then.
-		if newStatus == "ready" {
-			h.dispatchVideoReady(userID, videoID, shareToken, duration)
-		}
-
-		audioFilter := ""
-		if h.noiseReductionFilter != "" {
-			var noiseReduction bool
-			if err := h.db.QueryRow(r.Context(),
-				"SELECT noise_reduction FROM users WHERE id = $1", userID,
-			).Scan(&noiseReduction); err == nil && noiseReduction {
-				audioFilter = h.noiseReductionFilter
+			if !queued && !h.plannedUploadFinalized(r.Context(), videoID, userID) {
+				httputil.WriteError(w, http.StatusNotFound, "video not found")
+				return
 			}
-		}
-
-		if audioFilter != "" {
-			if _, err := h.db.Exec(r.Context(),
-				"UPDATE videos SET noise_reduction = true WHERE id = $1", videoID,
-			); err != nil {
-				slog.Error("failed to set noise_reduction on video", "video_id", videoID, "error", err)
+			if queued && newStatus == "ready" {
+				h.dispatchVideoReady(userID, videoID, shareToken, duration)
 			}
-		}
-
-		if webcamKey != nil {
-			h.EnqueueJob(r.Context(), JobTypeComposite, videoID, map[string]any{
-				"fileKey":      fileKey,
-				"webcamKey":    *webcamKey,
-				"thumbnailKey": thumbnailFileKey(userID, shareToken),
-				"contentType":  expectedContentType,
-				"duration":     duration,
-			})
 		} else {
-			h.EnqueueJob(r.Context(), JobTypeThumbnail, videoID, map[string]any{
-				"thumbnailKey": thumbnailFileKey(userID, shareToken),
-			})
-			h.EnqueueJob(r.Context(), JobTypeTranscribe, videoID, nil)
+			tag, err := h.db.Exec(r.Context(),
+				`UPDATE videos SET status = $1,
+				     processing_started_at = CASE WHEN $1 = 'processing' THEN now() ELSE NULL END,
+				     updated_at = now()
+				 WHERE id = $2 AND user_id = $3 AND status = 'uploading'`,
+				newStatus, videoID, userID,
+			)
+			if err != nil {
+				httputil.WriteError(w, http.StatusInternalServerError, "failed to update video")
+				return
+			}
+			if tag.RowsAffected() == 0 {
+				if req.Title == "" && h.plannedUploadFinalized(r.Context(), videoID, userID) {
+					w.WriteHeader(http.StatusNoContent)
+					return
+				}
+				httputil.WriteError(w, http.StatusNotFound, "video not found")
+				return
+			}
 
-			if duration == 0 {
-				h.EnqueueJob(r.Context(), JobTypeProbe, videoID, map[string]any{"fileKey": fileKey})
+			// A webcam video is watchable only once its composite job is done,
+			// and the job sends video.ready then.
+			if newStatus == "ready" {
+				h.dispatchVideoReady(userID, videoID, shareToken, duration)
 			}
-			if expectedContentType == "video/webm" {
-				h.EnqueueJob(r.Context(), JobTypeTranscode, videoID, map[string]any{
-					"fileKey":     fileKey,
-					"audioFilter": audioFilter,
-				})
+
+			audioFilter := ""
+			if h.noiseReductionFilter != "" {
+				var noiseReduction bool
+				if err := h.db.QueryRow(r.Context(),
+					"SELECT noise_reduction FROM users WHERE id = $1", userID,
+				).Scan(&noiseReduction); err == nil && noiseReduction {
+					audioFilter = h.noiseReductionFilter
+				}
 			}
-			if expectedContentType == "video/mp4" || expectedContentType == "video/quicktime" {
-				h.EnqueueJob(r.Context(), JobTypeNormalize, videoID, map[string]any{
-					"fileKey":     fileKey,
-					"audioFilter": audioFilter,
+
+			if audioFilter != "" {
+				if _, err := h.db.Exec(r.Context(),
+					"UPDATE videos SET noise_reduction = true WHERE id = $1", videoID,
+				); err != nil {
+					slog.Error("failed to set noise_reduction on video", "video_id", videoID, "error", err)
+				}
+			}
+
+			if webcamKey != nil {
+				h.EnqueueJob(r.Context(), JobTypeComposite, videoID, map[string]any{
+					"fileKey":      fileKey,
+					"webcamKey":    *webcamKey,
+					"thumbnailKey": thumbnailFileKey(userID, shareToken),
+					"contentType":  expectedContentType,
+					"duration":     duration,
 				})
+			} else {
+				h.EnqueueJob(r.Context(), JobTypeThumbnail, videoID, map[string]any{
+					"thumbnailKey": thumbnailFileKey(userID, shareToken),
+				})
+				h.EnqueueJob(r.Context(), JobTypeTranscribe, videoID, nil)
+
+				if duration == 0 {
+					h.EnqueueJob(r.Context(), JobTypeProbe, videoID, map[string]any{"fileKey": fileKey})
+				}
+				if expectedContentType == "video/webm" {
+					h.EnqueueJob(r.Context(), JobTypeTranscode, videoID, map[string]any{
+						"fileKey":     fileKey,
+						"audioFilter": audioFilter,
+					})
+				}
+				if expectedContentType == "video/mp4" || expectedContentType == "video/quicktime" {
+					h.EnqueueJob(r.Context(), JobTypeNormalize, videoID, map[string]any{
+						"fileKey":     fileKey,
+						"audioFilter": audioFilter,
+					})
+				}
 			}
 		}
 	}

@@ -57,6 +57,7 @@ func resetStuckProcessing(ctx context.Context, db database.DBTX, storage ObjectS
 		            ELSE capture_warning || ' ' || $1 END,
 		        updated_at = now()
 		 WHERE status = 'processing'
+		   AND NOT EXISTS (SELECT 1 FROM upload_finalization f WHERE f.video_id = videos.id)
 		   AND (processing_started_at < now() - INTERVAL '`+stuckProcessingAfter+`'
 		            - CASE WHEN webcam_key IS NOT NULL THEN make_interval(secs => LEAST(2 * duration, $2)) ELSE INTERVAL '0 seconds' END
 		        OR processing_started_at IS NULL)

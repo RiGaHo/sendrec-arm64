@@ -276,6 +276,7 @@ func transcodeExistingWebM(ctx context.Context, db database.DBTX, storage Object
 		`SELECT id, file_key FROM videos
 		 WHERE content_type = 'video/webm' AND status = 'ready'
 		   AND created_at < now() - interval '5 minutes'
+		   AND NOT EXISTS (SELECT 1 FROM upload_finalization f WHERE f.video_id = videos.id)
 		   AND transcode_attempts < $1
 		 ORDER BY created_at DESC LIMIT 50`, maxTranscodeAttempts)
 	if err != nil {
@@ -302,6 +303,7 @@ func normalizeExistingVideos(ctx context.Context, db database.DBTX, storage Obje
 		 WHERE content_type IN ('video/mp4', 'video/quicktime')
 		   AND status = 'ready' AND ios_normalized = false
 		   AND created_at < now() - interval '5 minutes'
+		   AND NOT EXISTS (SELECT 1 FROM upload_finalization f WHERE f.video_id = videos.id)
 		   AND transcode_attempts < $1
 		 ORDER BY created_at DESC LIMIT 50`, maxTranscodeAttempts)
 	if err != nil {

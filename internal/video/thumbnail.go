@@ -351,6 +351,7 @@ func RegenerateMissingThumbnails(ctx context.Context, db database.DBTX, storage 
 		 WHERE id IN (
 		     SELECT id FROM videos
 		     WHERE status = 'ready' AND thumbnail_version < media_version
+		       AND NOT EXISTS (SELECT 1 FROM upload_finalization f WHERE f.video_id = videos.id)
 		       AND (thumbnail_retry_at IS NULL OR thumbnail_retry_at <= now())
 		       AND updated_at < now() - INTERVAL '10 minutes'
 		     ORDER BY thumbnail_retry_at NULLS FIRST, updated_at LIMIT 10

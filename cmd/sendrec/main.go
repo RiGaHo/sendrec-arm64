@@ -269,6 +269,7 @@ func main() {
 	cleanupCtx, cleanupCancel := context.WithCancel(context.Background())
 	defer cleanupCancel()
 	video.StartCleanupLoop(cleanupCtx, db.Pool, store, 10*time.Minute)
+	video.StartUploadFinalizationWorker(cleanupCtx, db.Pool, store, webhookClient, baseURL, os.Getenv("NOISE_REDUCTION_FILTER"), 5*time.Second)
 
 	if getEnv("TRANSCRIPTION_ENABLED", "false") == "true" {
 		transcriber, err := video.NewTranscriberFromEnv()
