@@ -1,7 +1,12 @@
-import { createHash } from "node:crypto";
-import { expect, test } from "@playwright/test";
+import { execFile } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
+import { promisify } from "node:util";
+import { expect, test, type Page } from "@playwright/test";
 import { getAccessToken, loginAsSecondUser, loginViaAPI } from "../helpers/auth";
 import { query, queryRows } from "../helpers/db";
+import { createWorkspace } from "../helpers/workspace";
 
 const PART_SIZE = 64 * 1024 * 1024;
 const TOTAL_SIZE = 104 * 1024 * 1024 + 17;
@@ -184,3 +189,105 @@ test("an unfinished multipart webcam blocks finalization and is purged on cancel
     await page.request.delete(abortPath, { headers });
   }
 });
+
+for (const withWebcam of [false, true]) {
+  test(`multipart screen recording ${withWebcam ? "with" : "without"} multipart camera plays after finalization`, async ({ page }) => {
+    test.setTimeout(120_000);
+    await loginViaAPI(page);
+    const headers = { Authorization: `Bearer ${getAccessToken(page)}` };
+    const workspace = await createWorkspace(page, `Multipart playback ${randomUUID()}`);
+    const scoped = { ...headers, "X-Organization-Id": workspace.id };
+    await page.goto("/login");
+
+    const created = await page.request.post("/api/videos", {
+      headers: scoped,
+      data: {
+        title: "Multipart screen recording", fileSize: TOTAL_SIZE, duration: 1,
+        contentType: "video/webm", multipart: true,
+        ...(withWebcam && { webcamFileSize: TOTAL_SIZE, webcamContentType: "video/webm" }),
+      },
+    });
+    expect(created.status()).toBe(201);
+    const plan = await created.json();
+    const videoAPI = `/api/videos/${plan.id}`;
+    try {
+      expect(plan.partSize).toBe(PART_SIZE);
+      expect(plan.webcamPartSize).toBe(withWebcam ? PART_SIZE : undefined);
+      expect((await page.request.post(`${videoAPI}/multipart/main/part`, {
+        headers, data: { number: 1 },
+      })).status()).toBe(404);
+      await uploadPlayableRecording(page, videoAPI, scoped, "main", !withWebcam);
+      if (withWebcam) await uploadPlayableRecording(page, videoAPI, scoped, "webcam", false);
+      expect((await page.request.patch(videoAPI, { headers: scoped, data: { status: "ready" } })).status()).toBe(204);
+      if (withWebcam && process.env.SENDREC_E2E_COMPOSE_RESTART === "1") await restartApp(page);
+      expect((await page.request.patch(videoAPI, { headers: scoped, data: { status: "ready" } })).status()).toBe(204);
+
+      await expect.poll(async () => {
+        const [video] = await queryRows<{ status: string; capture_warning: string | null }>(
+          "SELECT status, capture_warning FROM videos WHERE id = $1", [plan.id],
+        );
+        return video;
+      }, { timeout: 60_000 }).toEqual({ status: "ready", capture_warning: null });
+
+      await page.goto(`/watch/${plan.shareToken}`);
+      const player = page.locator("video");
+      await expect(player).toBeVisible();
+      await player.evaluate(async (video: HTMLVideoElement) => { video.muted = true; await video.play(); });
+      await expect.poll(() => player.evaluate((video: HTMLVideoElement) => video.currentTime)).toBeGreaterThan(0);
+    } finally {
+      await page.request.delete(videoAPI, { headers: scoped });
+      await page.request.delete(`/api/organizations/${workspace.id}`, { headers });
+    }
+  });
+}
+
+async function uploadPlayableRecording(
+  page: Page, videoAPI: string, headers: Record<string, string>,
+  role: "main" | "webcam", restartDuringUpload: boolean,
+) {
+  // Keep the tiny synthetic WebM playable and reach the production part size
+  // by appending an EBML Void element inside its existing Segment.
+  const fixture = await readFile(new URL("../fixtures/test-video.webm", import.meta.url));
+  const segment = fixture.indexOf(Buffer.from([0x18, 0x53, 0x80, 0x67]));
+  expect(segment).toBeGreaterThan(0);
+  const sizeOffset = segment + 4;
+  expect(fixture[sizeOffset]).toBe(1);
+  fixture.writeBigUInt64BE((1n << 56n) | BigInt(TOTAL_SIZE - sizeOffset - 8), sizeOffset);
+  const prefix = Buffer.alloc(fixture.length + 9);
+  fixture.copy(prefix);
+  prefix[fixture.length] = 0xec;
+  prefix.writeBigUInt64BE((1n << 56n) | BigInt(TOTAL_SIZE - prefix.length), fixture.length + 1);
+
+  const path = `${videoAPI}/multipart/${role}`;
+  const etags: string[] = [];
+  for (const [index, size] of [PART_SIZE, TOTAL_SIZE - PART_SIZE].entries()) {
+    const signed = await page.request.post(`${path}/part`, { headers, data: { number: index + 1 } });
+    expect(signed.status()).toBe(200);
+    const { uploadUrl } = await signed.json();
+    const result = await page.evaluate(async ({ uploadUrl, size, prefix }) => {
+      const bytes = new Uint8Array(size);
+      bytes.set(prefix);
+      const response = await fetch(uploadUrl, { method: "PUT", body: new Blob([bytes]), credentials: "omit" });
+      return { status: response.status, etag: response.headers.get("ETag") };
+    }, { uploadUrl, size, prefix: index === 0 ? [...prefix] : [] });
+    expect(result.status).toBe(200);
+    expect(result.etag).toBeTruthy();
+    etags.push(result.etag!);
+    if (index === 0 && restartDuringUpload && process.env.SENDREC_E2E_COMPOSE_RESTART === "1") await restartApp(page);
+  }
+  expect((await page.request.post(`${path}/complete`, { headers, data: { etags } })).status()).toBe(204);
+}
+
+async function restartApp(page: Page) {
+  const cwd = fileURLToPath(new URL("../../..", import.meta.url));
+  const compose = ["compose", "-f", "docker-compose.e2e.yml"];
+  await promisify(execFile)("docker", [...compose, "kill", "-s", "SIGKILL", "sendrec"], { cwd });
+  await promisify(execFile)("docker", [...compose, "start", "sendrec"], { cwd });
+  await expect.poll(async () => {
+    try {
+      return (await page.request.get("/api/health", { timeout: 1000 })).status();
+    } catch {
+      return 0;
+    }
+  }, { timeout: 30_000 }).toBe(200);
+}

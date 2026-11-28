@@ -220,6 +220,7 @@ jobs:
       - name: Run e2e tests
         run: cd web && pnpm e2e
         env:
+          SENDREC_E2E_COMPOSE_RESTART: "1"
           BASE_URL: http://localhost:8080
           DATABASE_URL: postgres://sendrec:sendrec@localhost:5433/sendrec
 

@@ -20,7 +20,7 @@ export async function queryRows<T>(
 
 export async function truncateAllTables(): Promise<void> {
   await query(`
-    TRUNCATE users, videos, video_upload_objects, refresh_tokens, password_resets,
+    TRUNCATE users, videos, video_upload_objects, upload_finalization, refresh_tokens, password_resets,
              email_confirmations, video_comments, video_views,
              folders, tags, video_tags, notification_preferences,
              api_keys, webhook_deliveries, user_branding,
