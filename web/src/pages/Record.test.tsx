@@ -8,7 +8,8 @@ import { expectNoA11yViolations } from "../test-utils/a11y";
 
 const mockApiFetch = vi.fn();
 
-vi.mock("../api/client", () => ({
+vi.mock("../api/client", async (original) => ({
+  ...await original<typeof import("../api/client")>(),
   apiFetch: (...args: unknown[]) => mockApiFetch(...args),
 }));
 
@@ -700,8 +701,6 @@ describe("Record", () => {
       shareToken: "token-fail",
     });
 
-    // Mock the DELETE cleanup call
-    mockApiFetch.mockResolvedValueOnce(undefined);
 
     const blob = new Blob(["video"], { type: "video/webm" });
     await act(async () => {
@@ -709,7 +708,7 @@ describe("Record", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText("Upload failed")).toBeInTheDocument();
+      expect(screen.getByText(/^Upload failed/)).toBeInTheDocument();
     });
   });
 
@@ -798,7 +797,7 @@ describe("Record", () => {
     expect(screen.queryByText("Upload failed")).not.toBeInTheDocument();
   });
 
-  it("deletes created video when upload fails", async () => {
+  it("retains the upload plan on transfer failure", async () => {
     class FailingXHR extends MockXHR {
       status = 500;
       send = vi.fn().mockImplementation(function (this: FailingXHR) {
@@ -824,8 +823,6 @@ describe("Record", () => {
       shareToken: "token-cleanup",
     });
 
-    // Mock the DELETE cleanup
-    mockApiFetch.mockResolvedValueOnce(undefined);
 
     const blob = new Blob(["video"], { type: "video/webm" });
     await act(async () => {
@@ -833,16 +830,15 @@ describe("Record", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText("Upload failed")).toBeInTheDocument();
+      expect(screen.getByText(/^Upload failed/)).toBeInTheDocument();
     });
 
-    // Verify DELETE was called for cleanup
     const deleteCall = mockApiFetch.mock.calls.find(
       (call: unknown[]) =>
         call[0] === "/api/videos/video-cleanup/upload" &&
         (call[1] as { method: string })?.method === "DELETE"
     );
-    expect(deleteCall).toBeDefined();
+    expect(deleteCall).toBeUndefined();
   });
 
   it("shows error when create API returns null", async () => {
@@ -1093,8 +1089,6 @@ describe("Record", () => {
       webcamUploadUrl: "https://s3.example.com/webcam",
     });
 
-    // Mock DELETE cleanup
-    mockApiFetch.mockResolvedValueOnce(undefined);
 
     const screenBlob = new Blob(["screen"], { type: "video/webm" });
     const webcamBlob = new Blob(["webcam"], { type: "video/webm" });
@@ -1103,7 +1097,7 @@ describe("Record", () => {
     });
 
     await waitFor(() => {
-      expect(screen.getByText("Upload failed")).toBeInTheDocument();
+      expect(screen.getByText(/^Upload failed/)).toBeInTheDocument();
     });
   });
 
@@ -1320,7 +1314,6 @@ describe("Record", () => {
       await waitFor(() => expect(screen.getByTestId("recorder")).toBeInTheDocument());
 
       mockApiFetch.mockResolvedValueOnce({ id: "video-1", uploadUrl: "https://s3.example.com/1", shareToken: "t1" });
-      mockApiFetch.mockResolvedValueOnce(undefined); // DELETE of the failed video
       await act(async () => {
         capturedOnRecordingComplete!(take, 30);
       });

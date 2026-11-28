@@ -7,7 +7,8 @@ import { expectNoA11yViolations } from "../test-utils/a11y";
 
 const mockApiFetch = vi.fn();
 
-vi.mock("../api/client", () => ({
+vi.mock("../api/client", async (original) => ({
+  ...await original<typeof import("../api/client")>(),
   apiFetch: (...args: unknown[]) => mockApiFetch(...args),
 }));
 

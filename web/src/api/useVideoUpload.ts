@@ -1,8 +1,9 @@
 import { useEffect, useRef, useState } from "react";
+import { canceledByUser } from "./videoUpload";
 
 export function useVideoUpload() {
   const controller = useRef<AbortController | null>(null);
-  const [partError, setPartError] = useState<Error | null>(null);
+  const [failure, setFailure] = useState<{ error: Error; phase: "part" | "finalization" } | null>(null);
   const retry = useRef<(() => void) | null>(null);
 
   useEffect(() => () => controller.current?.abort(), []);
@@ -12,7 +13,7 @@ export function useVideoUpload() {
     return controller.current.signal;
   }
 
-  function retryPart(error: Error): Promise<boolean> {
+  function retryPart(error: Error, phase: "part" | "finalization" = "part"): Promise<boolean> {
     const signal = controller.current?.signal;
     if (!signal || signal.aborted) return Promise.resolve(false);
     return new Promise((resolve) => {
@@ -20,18 +21,18 @@ export function useVideoUpload() {
       function finish(again: boolean) {
         signal?.removeEventListener("abort", cancel);
         retry.current = null;
-        setPartError(null);
+        setFailure(null);
         resolve(again);
       }
       retry.current = () => finish(true);
       signal.addEventListener("abort", cancel, { once: true });
-      setPartError(error);
+      setFailure({ error, phase });
     });
   }
 
   return {
-    start, retryPart, partError,
+    start, retryPart, failure,
     retry: () => retry.current?.(),
-    cancel: () => controller.current?.abort(),
+    cancel: () => controller.current?.abort(canceledByUser),
   };
 }

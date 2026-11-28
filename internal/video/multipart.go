@@ -95,12 +95,12 @@ func (h *Handler) handleMultipart(w http.ResponseWriter, r *http.Request, comple
 		}
 		if !verify() {
 			if state == "complete" {
-				httputil.WriteError(w, http.StatusConflict, "stored object could not be verified")
+				httputil.WriteError(w, http.StatusBadGateway, "stored object could not be verified")
 				return
 			}
 			parts, err := store.ListParts(ctx, key, *uploadID)
 			if err != nil {
-				httputil.WriteError(w, http.StatusConflict, "could not list upload parts")
+				httputil.WriteError(w, http.StatusBadGateway, "could not list upload parts")
 				return
 			}
 			completed, err := storage.ValidateMultipartParts(size, partSize, parts, req.ETags)
@@ -112,7 +112,7 @@ func (h *Handler) handleMultipart(w http.ResponseWriter, r *http.Request, comple
 				slog.Warn("multipart completion returned an error", "video_id", videoID, "error", err)
 			}
 			if !verify() {
-				httputil.WriteError(w, http.StatusConflict, "stored object could not be verified")
+				httputil.WriteError(w, http.StatusBadGateway, "stored object could not be verified")
 				return
 			}
 		}

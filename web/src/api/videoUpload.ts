@@ -1,4 +1,4 @@
-import { apiFetch } from "./client";
+import { ApiError, apiFetch } from "./client";
 
 export interface VideoUploadPlan {
   id: string;
@@ -7,6 +7,32 @@ export interface VideoUploadPlan {
   webcamUploadUrl?: string;
   partSize?: number;
   webcamPartSize?: number;
+}
+
+export const canceledByUser = new Error("Upload canceled");
+export type UploadRetry = (error: Error, phase?: "part" | "finalization") => Promise<boolean>;
+
+async function retryFinalization(action: () => Promise<unknown>, signal: AbortSignal, retry: UploadRetry) {
+  for (;;) {
+    signal.throwIfAborted();
+    try {
+      await action();
+      return;
+    } catch (error) {
+      signal.throwIfAborted();
+      const temporary = error instanceof TypeError || (error instanceof ApiError &&
+        (error.status === 408 || error.status === 429 || error.status >= 500));
+      if (!temporary) throw error;
+      const message = error instanceof Error ? error.message : "Request failed";
+      if (!await retry(new Error(`Finalization interrupted: ${message}`), "finalization")) throw error;
+    }
+  }
+}
+
+export function finalizeVideoUpload(id: string, signal: AbortSignal, retry: UploadRetry) {
+  return retryFinalization(() => apiFetch(`/api/videos/${id}`, {
+    method: "PATCH", body: JSON.stringify({ status: "ready" }), signal,
+  }), signal, retry);
 }
 
 function putBlob(
@@ -35,7 +61,7 @@ function putBlob(
 export async function uploadVideoObject(
   plan: VideoUploadPlan, role: "main" | "webcam", blob: Blob, contentType: string,
   onProgress: (percent: number) => void, signal: AbortSignal,
-  retryPart: (error: Error) => Promise<boolean>,
+  retryPart: UploadRetry,
 ): Promise<void> {
   const partSize = role === "main" ? plan.partSize : plan.webcamPartSize;
   const uploadUrl = role === "main" ? plan.uploadUrl : plan.webcamUploadUrl;
@@ -74,7 +100,9 @@ export async function uploadVideoObject(
       }
     }
   }
-  await apiFetch(`${path}/complete`, { method: "POST", body: JSON.stringify({ etags }), signal });
+  await retryFinalization(() => apiFetch(`${path}/complete`, {
+    method: "POST", body: JSON.stringify({ etags }), signal,
+  }), signal, retryPart);
 }
 
 export function abortVideoUpload(id: string) {

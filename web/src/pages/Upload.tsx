@@ -1,7 +1,7 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api/client";
-import { abortVideoUpload, uploadVideoObject, type VideoUploadPlan } from "../api/videoUpload";
+import { abortVideoUpload, canceledByUser, finalizeVideoUpload, uploadVideoObject, type VideoUploadPlan } from "../api/videoUpload";
 import { useVideoUpload } from "../api/useVideoUpload";
 import { LimitsResponse } from "../types/limits";
 
@@ -178,10 +178,7 @@ export function Upload() {
           (percent) => setProgress(20 + Math.round(percent * 0.6)), signal, transfer.retryPart);
         signal.throwIfAborted();
 
-        await apiFetch(`/api/videos/${result.id}`, {
-          method: "PATCH",
-          body: JSON.stringify({ status: "ready" }),
-        });
+        await finalizeVideoUpload(result.id, signal, transfer.retryPart);
 
         setProgress(100);
         uploadResults.push({
@@ -189,7 +186,7 @@ export function Upload() {
           shareUrl: `${window.location.origin}/watch/${result.shareToken}`,
         });
       } catch (err) {
-        if (videoId) {
+        if (videoId && signal.reason === canceledByUser) {
           void abortVideoUpload(videoId).catch(() => {});
         }
         uploadResults.push({
@@ -260,10 +257,10 @@ export function Upload() {
             <p className="upload-status-title">
               Uploading {currentFileIndex + 1} of {files.length}...
             </p>
-            {transfer.partError && (
+            {transfer.failure && (
               <div role="alert">
-                <p>{transfer.partError.message}</p>
-                <button type="button" onClick={transfer.retry}>Retry part</button>
+                <p>{transfer.failure.error.message}</p>
+                <button type="button" onClick={transfer.retry}>{transfer.failure.phase === "part" ? "Retry part" : "Retry finalization"}</button>
               </div>
             )}
             <button type="button" onClick={transfer.cancel}>Cancel upload</button>

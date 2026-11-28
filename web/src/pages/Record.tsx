@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { apiFetch } from "../api/client";
-import { abortVideoUpload, uploadVideoObject, type VideoUploadPlan } from "../api/videoUpload";
+import { abortVideoUpload, canceledByUser, finalizeVideoUpload, uploadVideoObject, type VideoUploadPlan } from "../api/videoUpload";
 import { useVideoUpload } from "../api/useVideoUpload";
 import { CameraRecorder } from "../components/CameraRecorder";
 import { Recorder } from "../components/Recorder";
@@ -85,17 +85,14 @@ export function Record() {
 
       signal.throwIfAborted();
       setUploadStep("Finalizing...");
-      await apiFetch(`/api/videos/${result.id}`, {
-        method: "PATCH",
-        body: JSON.stringify({ status: "ready" }),
-      });
+      await finalizeVideoUpload(result.id, signal, transfer.retryPart);
 
       setRecordedVideoId(result.id);
       setShareUrl(`${window.location.origin}/watch/${result.shareToken}`);
       setStillProcessing(Boolean(webcamBlob));
       setFailedTake(null);
     } catch (err) {
-      if (videoId) {
+      if (videoId && signal.reason === canceledByUser) {
         void abortVideoUpload(videoId).catch(() => {});
       }
       setFailedTake({ blob, duration, webcamBlob });
@@ -186,13 +183,13 @@ export function Record() {
       <div className="page-container page-container--centered">
         <div style={{ textAlign: "center" }}>
           <p className="max-duration-label" style={{ marginBottom: 8 }}>{uploadStep || "Uploading..."}</p>
-          {transfer.partError && (
+          {transfer.failure && (
             <div role="alert">
-              <p>{transfer.partError.message}</p>
-              <button type="button" onClick={transfer.retry}>Retry part</button>
+              <p>{transfer.failure.error.message}</p>
+              <button type="button" onClick={transfer.retry}>{transfer.failure.phase === "part" ? "Retry part" : "Retry finalization"}</button>
             </div>
           )}
-          {uploadStep !== "Finalizing..." && <button type="button" onClick={transfer.cancel}>Cancel upload</button>}
+          <button type="button" onClick={transfer.cancel}>Cancel upload</button>
           {uploadStep.includes("Uploading") && (
             <>
               <div className="upload-progress-bar">
