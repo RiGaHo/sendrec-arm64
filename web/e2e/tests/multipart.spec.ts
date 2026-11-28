@@ -99,3 +99,59 @@ test("Garage accepts browser multipart uploads with CORS and preserves the bytes
     await page.request.delete(videoAPI, { headers });
   }
 });
+
+test("an unfinished multipart webcam blocks finalization and is purged on cancellation", async ({ page }) => {
+  await loginViaAPI(page);
+  const headers = { Authorization: `Bearer ${getAccessToken(page)}` };
+  await page.goto("/login");
+
+  const created = await page.request.post("/api/videos", {
+    headers,
+    data: {
+      title: "Mixed upload plan",
+      fileSize: 4,
+      contentType: "video/webm",
+      webcamFileSize: PART_SIZE + 1,
+      webcamContentType: "video/webm",
+      duration: 2,
+      multipart: true,
+    },
+  });
+  expect(created.status()).toBe(201);
+  const plan = await created.json();
+  expect(plan.uploadUrl).toBeTruthy();
+  expect(plan.partSize).toBeUndefined();
+  expect(plan.webcamPartSize).toBe(PART_SIZE);
+
+  const videoAPI = `/api/videos/${plan.id}`;
+  const abortPath = `${videoAPI}/upload`;
+  try {
+    const main = await page.evaluate(async (url) => {
+      const result = await fetch(url, {
+        method: "PUT", headers: { "Content-Type": "video/webm" }, body: "main", credentials: "omit",
+      });
+      return result.status;
+    }, plan.uploadUrl as string);
+    expect(main).toBe(200);
+    const signed = await page.request.post(`${videoAPI}/multipart/webcam/part`, { headers, data: { number: 2 } });
+    expect(signed.status()).toBe(200);
+    const { uploadUrl } = await signed.json();
+
+    expect((await page.request.patch(videoAPI, { headers, data: { status: "ready" } })).status()).toBe(400);
+    expect((await page.request.delete(abortPath, { headers })).status()).toBe(204);
+    expect((await page.request.delete(abortPath, { headers })).status()).toBe(204);
+    await expect.poll(async () => {
+      const videos = await queryRows<{ purged: boolean }>(
+        "SELECT file_purged_at IS NOT NULL AS purged FROM videos WHERE id = $1", [plan.id],
+      );
+      return videos[0]?.purged;
+    }).toBe(true);
+
+    // The presigned URL still has time left, so a rejected PUT verifies that
+    // Garage discarded its upload ID.
+    const afterAbort = await fetch(uploadUrl, { method: "PUT", body: "x" });
+    expect(afterAbort.status).toBe(404);
+  } finally {
+    await page.request.delete(abortPath, { headers });
+  }
+});

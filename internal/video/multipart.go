@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5"
@@ -167,18 +168,21 @@ func (h *Handler) handleMultipart(w http.ResponseWriter, r *http.Request, comple
 func (h *Handler) AbortVideoUpload(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	videoID := chi.URLParam(r, "id")
-	tag, err := h.db.Exec(ctx, `
+	var fileKey string
+	var webcamKey *string
+	err := h.db.QueryRow(ctx, `
 		UPDATE videos v SET status = 'deleted', updated_at = now()
 		WHERE v.id = $1 AND v.user_id = $2
 		  AND v.organization_id IS NOT DISTINCT FROM NULLIF($3, '')::uuid
 		  AND v.status = 'uploading'
-		  AND EXISTS (SELECT 1 FROM video_upload_objects o WHERE o.video_id = v.id)`,
-		videoID, auth.UserIDFromContext(ctx), auth.OrgIDFromContext(ctx))
-	if err != nil {
+		  AND EXISTS (SELECT 1 FROM video_upload_objects o WHERE o.video_id = v.id)
+		RETURNING v.file_key, v.webcam_key`,
+		videoID, auth.UserIDFromContext(ctx), auth.OrgIDFromContext(ctx)).Scan(&fileKey, &webcamKey)
+	if err != nil && !errors.Is(err, pgx.ErrNoRows) {
 		httputil.WriteError(w, http.StatusInternalServerError, "could not abort upload")
 		return
 	}
-	if tag.RowsAffected() == 0 {
+	if errors.Is(err, pgx.ErrNoRows) {
 		var status string
 		err := h.db.QueryRow(ctx, `SELECT status FROM videos
 			WHERE id = $1 AND user_id = $2
@@ -188,6 +192,14 @@ func (h *Handler) AbortVideoUpload(w http.ResponseWriter, r *http.Request) {
 			httputil.WriteError(w, http.StatusNotFound, "upload not found")
 			return
 		}
+	} else {
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			if err := purgeVideoObjects(ctx, h.db, h.storage, videoID, &fileKey, webcamKey); err != nil {
+				slog.Error("upload abort: objects not purged, cleanup will retry", "video_id", videoID, "error", err)
+			}
+		}()
 	}
 	w.WriteHeader(http.StatusNoContent)
 }
