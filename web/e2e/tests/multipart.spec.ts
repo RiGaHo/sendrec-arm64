@@ -1,0 +1,98 @@
+import { createHash } from "node:crypto";
+import { expect, test } from "@playwright/test";
+import { getAccessToken, loginAsSecondUser, loginViaAPI } from "../helpers/auth";
+import { queryRows } from "../helpers/db";
+
+const PART_SIZE = 64 * 1024 * 1024;
+const TOTAL_SIZE = 104 * 1024 * 1024 + 17;
+
+test("Garage accepts browser multipart uploads with CORS and preserves the bytes", async ({ page, context }) => {
+  await loginViaAPI(page);
+  const headers = { Authorization: `Bearer ${getAccessToken(page)}` };
+  await page.goto("/login");
+
+  const created = await page.request.post("/api/videos/upload", {
+    headers,
+    data: { title: "Garage multipart verification", contentType: "video/mp4", fileSize: TOTAL_SIZE, multipart: true },
+  });
+  expect(created.status()).toBe(201);
+  const plan = await created.json();
+  expect(plan.partSize).toBe(PART_SIZE);
+  expect(plan.uploadUrl).toBeFalsy();
+  const videoAPI = `/api/videos/${plan.id}`;
+  const path = `${videoAPI}/multipart/main`;
+
+  try {
+    expect((await page.request.post(`${path}/part`, { data: { number: 1 } })).status()).toBe(401);
+    const outsider = await context.newPage();
+    try {
+      await loginAsSecondUser(outsider);
+      expect((await outsider.request.post(`${path}/part`, {
+        headers: { Authorization: `Bearer ${getAccessToken(outsider)}` },
+        data: { number: 1 },
+      })).status()).toBe(404);
+    } finally {
+      await outsider.close();
+    }
+
+    expect((await page.request.post(`${path}/part`, { headers, data: { number: 3 } })).status()).toBe(400);
+    expect((await page.request.patch(videoAPI, { headers, data: { status: "ready" } })).status()).toBe(400);
+
+    const etags: string[] = [];
+    const expectedHash = createHash("sha256");
+    for (const [index, size] of [PART_SIZE, TOTAL_SIZE - PART_SIZE].entries()) {
+      const number = index + 1;
+      const sign = await page.request.post(`${path}/part`, { headers, data: { number } });
+      expect(sign.status()).toBe(200);
+      const { uploadUrl } = await sign.json();
+      expect(new URL(uploadUrl).hostname).toBe("localhost");
+      expect(size).toBeLessThan(100_000_000);
+
+      const result = await page.evaluate(async ({ uploadUrl, size, number }) => {
+        const bytes = new Uint8Array(size).fill(number * 41);
+        const response = await fetch(uploadUrl, { method: "PUT", body: new Blob([bytes]), credentials: "omit" });
+        return { status: response.status, etag: response.headers.get("ETag") };
+      }, { uploadUrl, size, number });
+      expect(result.status).toBe(200);
+      expect(result.etag).toBeTruthy();
+      etags.push(result.etag!);
+      expectedHash.update(Buffer.alloc(size, number * 41));
+
+      if (number === 1) {
+        expect((await page.request.post(`${path}/complete`, { headers, data: { etags } })).status()).toBe(400);
+      }
+    }
+
+    expect((await page.request.post(`${path}/complete`, {
+      headers, data: { etags: ["opaque-invalid-etag", etags[1]] },
+    })).status()).toBe(400);
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      expect((await page.request.post(`${path}/complete`, { headers, data: { etags } })).status()).toBe(204);
+    }
+
+    const objects = await queryRows<{ state: string }>(
+      "SELECT state FROM video_upload_objects WHERE video_id = $1 AND role = 'main'", [plan.id],
+    );
+    expect(objects).toEqual([{ state: "complete" }]);
+    expect((await page.request.patch(videoAPI, { headers, data: { status: "ready" } })).status()).toBe(204);
+
+    const download = await page.request.get(`${videoAPI}/download`, { headers });
+    expect(download.status()).toBe(200);
+    const { downloadUrl } = await download.json();
+    const object = await fetch(downloadUrl);
+    expect(object.ok).toBe(true);
+    expect(object.headers.get("content-type")).toBe("video/mp4");
+    expect(object.headers.get("content-length")).toBe(String(TOTAL_SIZE));
+    const hash = createHash("sha256");
+    const reader = object.body!.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      hash.update(value);
+    }
+    expect(hash.digest("hex")).toBe(expectedHash.digest("hex"));
+  } finally {
+    await page.request.delete(videoAPI, { headers });
+  }
+});

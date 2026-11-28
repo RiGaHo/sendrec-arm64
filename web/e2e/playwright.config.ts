@@ -18,12 +18,18 @@ export default defineConfig({
   projects: [
     {
       name: "chromium",
+      testIgnore: "**/multipart.spec.ts",
       use: {
         ...devices["Desktop Chrome"],
         launchOptions: {
           args: ["--disable-web-security"],
         },
       },
+    },
+    {
+      name: "chromium-multipart",
+      testMatch: "**/multipart.spec.ts",
+      use: { ...devices["Desktop Chrome"] },
     },
   ],
 });
