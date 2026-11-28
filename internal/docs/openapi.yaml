@@ -2662,7 +2662,7 @@ paths:
       tags: [Videos]
       operationId: completeMultipartObject
       summary: Complete and verify a single object
-      description: Send the opaque ETags from the part PUT responses in part-number order, including any quotes. After all planned objects are available, use the existing video status update to finalize the video.
+      description: Send the opaque ETags from the part PUT responses in part-number order, including any quotes. The manifest has a 2 MiB request limit. After all planned objects are available, use the existing video status update to finalize the video.
       security:
         - bearerAuth: []
       requestBody:
@@ -2675,6 +2675,7 @@ paths:
               properties:
                 etags:
                   type: array
+                  maxItems: 10000
                   items: {type: string}
       responses:
         "204": {description: Stored object verified}
@@ -2682,8 +2683,10 @@ paths:
         "401": {description: Unauthorized}
         "403": {description: Organization writer access required}
         "404": {description: Upload unavailable in this context}
-        "409": {description: Storage state could not be verified}
+        "409": {description: No multipart session is available}
+        "413": {description: Completion manifest exceeds 2 MiB}
         "500": {description: Database operation failed}
+        "502": {description: Storage operation failed and may be retried}
         "503": {description: Multipart service unavailable}
 
   /api/videos/{id}/upload:

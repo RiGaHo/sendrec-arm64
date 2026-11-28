@@ -29,7 +29,9 @@ The app runs as UID/GID `10001:10001` on port 8080. Mount writable disk-backed `
 
 API clients can opt in with `"multipart": true` on either create endpoint. For each object, send a single PUT to its URL or use the returned part size to slice it sequentially. For example, sign part 1 with `POST /api/videos/<id>/multipart/main/part` and body `{"number":1}`. After all PUTs, send the ordered opaque ETags to `POST /api/videos/<id>/multipart/main/complete` in `{"etags":[...]}`. A separate camera uses role `webcam`. Finalize with `PATCH /api/videos/<id>` and body `{"status":"ready"}` after both objects are valid. Abandon a planned upload with `DELETE /api/videos/<id>/upload`. Unfinished uploads are subject to the existing 24-hour stale cleanup.
 
-Migration 72 adds persistent upload plans alongside existing videos. Before running its down migration, stop writes and abort outstanding multipart uploads. Dropping the table discards the identifiers required to resume cleanup. An older container image alone does not roll back a database migration.
+A transient error during Complete or the final status update can be retried in the browser without reuploading the files. Cancel explicitly to request immediate cleanup. Abandoned uploads remain subject to stale cleanup.
+
+Migration 72 adds persistent upload plans alongside existing videos. Migration 73 records initial media work together with the final video status. The server can reclaim that work on startup. Drain outstanding work before rolling migration 73 back. Before running its down migration, stop writes and abort outstanding multipart uploads. Dropping the table discards the identifiers required to resume cleanup. An older container image alone does not roll back a database migration.
 
 ### Upstream maintenance
 
