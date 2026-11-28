@@ -22,6 +22,7 @@ type Storage struct {
 	presigner *s3.PresignClient
 	bucket    string
 	maxBytes  int64
+	partSize  int64
 }
 
 type Config struct {
@@ -32,9 +33,13 @@ type Config struct {
 	SecretKey      string
 	Region         string
 	MaxUploadBytes int64
+	UploadPartSize int64
 }
 
 func New(ctx context.Context, cfg Config) (*Storage, error) {
+	if cfg.UploadPartSize == 0 {
+		cfg.UploadPartSize = DefaultUploadPartSize
+	}
 	if cfg.Region == "" {
 		cfg.Region = "eu-central-1"
 	}
@@ -69,6 +74,7 @@ func New(ctx context.Context, cfg Config) (*Storage, error) {
 		presigner: presigner,
 		bucket:    cfg.Bucket,
 		maxBytes:  cfg.MaxUploadBytes,
+		partSize:  cfg.UploadPartSize,
 	}, nil
 }
 

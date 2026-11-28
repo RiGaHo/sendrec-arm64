@@ -46,6 +46,15 @@ func main() {
 		log.Fatal("JWT_SECRET is required")
 	}
 
+	partSize := storage.DefaultUploadPartSize
+	if value, configured := os.LookupEnv("UPLOAD_PART_SIZE_BYTES"); configured {
+		var err error
+		partSize, err = storage.ParseUploadPartSize(value)
+		if err != nil {
+			log.Fatal(err)
+		}
+	}
+
 	// Only believe X-Forwarded-For when a reverse proxy actually sets it —
 	// otherwise any client can forge it and mint a fresh rate-limit bucket
 	// per request. Set TRUSTED_PROXY=true when running behind Caddy/Traefik.
@@ -82,6 +91,7 @@ func main() {
 		SecretKey:      os.Getenv("S3_SECRET_KEY"),
 		Region:         getEnv("S3_REGION", "eu-central-1"),
 		MaxUploadBytes: getEnvInt64("MAX_UPLOAD_BYTES", 500*1024*1024),
+		UploadPartSize: partSize,
 	})
 	if err != nil {
 		log.Fatalf("storage initialization failed: %v", err)
