@@ -6,11 +6,15 @@ import (
 	"log/slog"
 
 	"github.com/sendrec/sendrec/internal/database"
-	"github.com/sendrec/sendrec/internal/storage"
 )
 
+type multipartCleanupStorage interface {
+	MultipartUploadIDs(context.Context, string) ([]string, error)
+	AbortMultipartUpload(context.Context, string, string) error
+}
+
 func purgeUploadPlans(ctx context.Context, db database.DBTX, objects ObjectStorage, videoID string) error {
-	store, ok := objects.(*storage.Storage)
+	store, ok := objects.(multipartCleanupStorage)
 	if !ok {
 		return nil
 	}
@@ -50,7 +54,7 @@ func purgeUploadPlans(ctx context.Context, db database.DBTX, objects ObjectStora
 // open sessions have been aborted and all allocated keys are durably queued
 // for deletion, including single PUTs and already completed multipart objects.
 func purgeDetachedUploadPlans(ctx context.Context, db database.DBTX, objects ObjectStorage) {
-	if _, ok := objects.(*storage.Storage); !ok {
+	if _, ok := objects.(multipartCleanupStorage); !ok {
 		return
 	}
 	rows, err := db.Query(ctx, `
