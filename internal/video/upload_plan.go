@@ -2,14 +2,30 @@ package video
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net/http"
 	"time"
 
+	"github.com/aws/smithy-go"
 	"github.com/sendrec/sendrec/internal/auth"
 	"github.com/sendrec/sendrec/internal/storage"
 )
 
 const videoUploadURLLifetime = 30 * time.Minute
+
+var errInvalidUploadPlan = errors.New("uploaded objects do not match the upload plan")
+
+func uploadHeadErrorStatus(err error) int {
+	var response smithy.APIError
+	if errors.As(err, &response) {
+		switch response.ErrorCode() {
+		case "404", "NotFound", "NoSuchKey":
+			return http.StatusBadRequest
+		}
+	}
+	return http.StatusBadGateway
+}
 
 type uploadObject struct {
 	key         string
@@ -102,17 +118,20 @@ func (h *Handler) verifyUploadPlan(ctx context.Context, videoID string) error {
 			return err
 		}
 		if !inOrganization {
-			return fmt.Errorf("upload plan belongs to another organization context")
+			return errInvalidUploadPlan
 		}
 		if state == "aborted" || (object.partSize != nil && state != "complete") {
-			return fmt.Errorf("planned upload is incomplete")
+			return errInvalidUploadPlan
 		}
 		size, contentType, err := h.storage.HeadObject(ctx, object.key)
 		if err != nil {
-			return err
+			if uploadHeadErrorStatus(err) == http.StatusBadRequest {
+				return errInvalidUploadPlan
+			}
+			return fmt.Errorf("verify planned object in storage: %w", err)
 		}
 		if size != object.size || contentType != object.contentType {
-			return fmt.Errorf("uploaded object does not match the plan")
+			return errInvalidUploadPlan
 		}
 	}
 	return rows.Err()
