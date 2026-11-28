@@ -10,6 +10,14 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  APP_IMAGE: ghcr.io/rigaho/sendrec-arm64
+  BASE_IMAGE: ghcr.io/rigaho/sendrec-arm64-base
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -31,6 +39,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - uses: actions/setup-go@v7
         with:
@@ -38,7 +48,7 @@ jobs:
 
       - uses: pnpm/action-setup@v6
         with:
-          version: 10.33.0
+          package_json_file: web/package.json
 
       - uses: actions/setup-node@v7
         with:
@@ -146,23 +156,32 @@ jobs:
   # the image build rejects both passed CI and only failed at release time.
   # Building the image here closes that gap.
   docker-build:
-    runs-on: ubuntu-latest
+    if: github.event_name != 'push' || github.repository != 'RiGaHo/sendrec-arm64'
+    strategy:
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 20
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Build image
-        run: docker build -t sendrec:ci .
+        run: |
+          docker build -t sendrec:ci .
+          bash hack/check-runtime-image.sh sendrec:ci
 
   e2e:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'workflow_dispatch'
     needs: test
     runs-on: ubuntu-latest
     timeout-minutes: 15
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
 
       - name: Start e2e environment
         run: docker compose -f docker-compose.e2e.yml up --build -d
@@ -184,7 +203,7 @@ jobs:
 
       - uses: pnpm/action-setup@v6
         with:
-          version: 10.33.0
+          package_json_file: web/package.json
 
       - uses: actions/setup-node@v7
         with:
@@ -215,3 +234,136 @@ jobs:
       - name: Stop e2e environment
         if: always()
         run: docker compose -f docker-compose.e2e.yml down -v
+
+  publish-platform:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'RiGaHo/sendrec-arm64'
+    needs: [test, e2e]
+    permissions:
+      contents: read
+      packages: write
+    strategy:
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-24.04
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    env:
+      ARCH: ${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Authenticate to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GHCR_TOKEN"
+
+      - name: Resolve and build the runtime base
+        shell: bash
+        run: |
+          for image in postgres:18-alpine dxflrs/garage:v2.2.0; do
+            docker buildx imagetools inspect --raw "$image" |
+              jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | contains(["amd64", "arm64"])'
+          done
+          alpine_digest=$(docker buildx imagetools inspect alpine:3.21 --format '{{json .Manifest}}' | jq -er .digest)
+          alpine="alpine:3.21@$alpine_digest"
+          key=$({ sed '/^# Application build stages/,$d' Dockerfile; printf '%s\n' "$alpine"; } | sha256sum | cut -d' ' -f1)
+          base="$BASE_IMAGE:base-$key-$ARCH"
+          if ! docker pull --platform "linux/$ARCH" "$base"; then
+            docker build --platform "linux/$ARCH" --target runtime-base \
+              --build-arg "ALPINE_IMAGE=$alpine" \
+              --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+              --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+              --label "org.opencontainers.image.version=base-$key" -t "$base" .
+            docker push "$base"
+            docker pull --platform "linux/$ARCH" "$base"
+          fi
+          test "$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$base")" = "linux/$ARCH"
+          base_digest=$(docker image inspect --format '{{index .RepoDigests 0}}' "$base")
+          echo "BASE_DIGEST=$base_digest" >> "$GITHUB_ENV"
+          echo "base-$key" > "base-$ARCH.txt"
+          printf '%s\n' "$base_digest" >> "base-$ARCH.txt"
+
+      - name: Build, check and publish the platform image
+        shell: bash
+        run: |
+          image="$APP_IMAGE:sha-$GITHUB_SHA-$ARCH"
+          docker build --platform "linux/$ARCH" --build-arg "BASE_IMAGE=$BASE_DIGEST" \
+            --build-arg "VERSION=sha-$GITHUB_SHA" \
+            --label "org.opencontainers.image.source=https://github.com/$GITHUB_REPOSITORY" \
+            --label "org.opencontainers.image.revision=$GITHUB_SHA" \
+            --label "org.opencontainers.image.version=sha-$GITHUB_SHA" \
+            --label "org.opencontainers.image.licenses=AGPL-3.0-only" -t "$image" .
+          bash hack/check-runtime-image.sh "$image"
+          docker push "$image"
+          docker pull --platform "linux/$ARCH" "$image"
+          docker image inspect --format '{{index .RepoDigests 0}}' "$image" > "app-$ARCH.txt"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: image-digests-${{ matrix.arch }}
+          path: |
+            base-${{ matrix.arch }}.txt
+            app-${{ matrix.arch }}.txt
+
+  publish:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && github.repository == 'RiGaHo/sendrec-arm64'
+    needs: publish-platform
+    permissions:
+      contents: read
+      packages: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: image-digests-*
+          merge-multiple: true
+
+      - name: Verify and publish multi-platform manifests
+        shell: bash
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin <<<"$GHCR_TOKEN"
+          mapfile -t amd_base < base-amd64.txt
+          mapfile -t arm_base < base-arm64.txt
+          test "${amd_base[0]}" = "${arm_base[0]}"
+          for arch in amd64 arm64; do
+            ref=$(cat "app-$arch.txt")
+            docker buildx imagetools inspect --format '{{json .Image}}' "$ref" |
+              jq -e --arg arch "$arch" --arg sha "$GITHUB_SHA" \
+                '.os == "linux" and .architecture == $arch and .config.Labels["org.opencontainers.image.revision"] == $sha'
+          done
+          base="$BASE_IMAGE:${amd_base[0]}"
+          if ! docker buildx imagetools inspect "$base" >/dev/null 2>&1; then
+            docker buildx imagetools create -t "$base" "${amd_base[1]}" "${arm_base[1]}"
+          fi
+          revision="$APP_IMAGE:sha-$GITHUB_SHA"
+          docker buildx imagetools create -t "$revision" "$(cat app-amd64.txt)" "$(cat app-arm64.txt)"
+          for image in "$base" "$revision"; do
+            docker buildx imagetools inspect --raw "$image" |
+              jq -e '[.manifests[].platform | select(.os == "linux") | .architecture] | sort == ["amd64", "arm64"]'
+          done
+
+          # A newer push may have arrived while these jobs were building.
+          current=$(git ls-remote "https://github.com/$GITHUB_REPOSITORY.git" refs/heads/main | cut -f1)
+          if [[ "$current" == "$GITHUB_SHA" ]]; then
+            docker buildx imagetools create -t "$APP_IMAGE:latest" "$revision"
+            revision_digest=$(docker buildx imagetools inspect "$revision" --format '{{json .Manifest}}' | jq -er .digest)
+            latest_digest=$(docker buildx imagetools inspect "$APP_IMAGE:latest" --format '{{json .Manifest}}' | jq -er .digest)
+            test "$revision_digest" = "$latest_digest"
+          fi
+          {
+            docker buildx imagetools inspect "$base"
+            docker buildx imagetools inspect "$revision"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          docker logout ghcr.io
+          for image in "$base" "$revision"; do
+            if ! docker buildx imagetools inspect "$image" >/dev/null 2>&1; then
+              echo "::warning::Anonymous pull failed for $image. Check the package visibility in GitHub."
+            fi
+          done
