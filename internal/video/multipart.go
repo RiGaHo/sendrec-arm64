@@ -161,3 +161,33 @@ func (h *Handler) handleMultipart(w http.ResponseWriter, r *http.Request, comple
 	}
 	httputil.WriteJSON(w, http.StatusOK, map[string]string{"uploadUrl": url})
 }
+
+// AbortVideoUpload retires the whole planned video, including mixed single-PUT
+// and multipart objects. The existing cleanup worker retries failed deletes.
+func (h *Handler) AbortVideoUpload(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	videoID := chi.URLParam(r, "id")
+	tag, err := h.db.Exec(ctx, `
+		UPDATE videos v SET status = 'deleted', updated_at = now()
+		WHERE v.id = $1 AND v.user_id = $2
+		  AND v.organization_id IS NOT DISTINCT FROM NULLIF($3, '')::uuid
+		  AND v.status = 'uploading'
+		  AND EXISTS (SELECT 1 FROM video_upload_objects o WHERE o.video_id = v.id)`,
+		videoID, auth.UserIDFromContext(ctx), auth.OrgIDFromContext(ctx))
+	if err != nil {
+		httputil.WriteError(w, http.StatusInternalServerError, "could not abort upload")
+		return
+	}
+	if tag.RowsAffected() == 0 {
+		var status string
+		err := h.db.QueryRow(ctx, `SELECT status FROM videos
+			WHERE id = $1 AND user_id = $2
+			  AND organization_id IS NOT DISTINCT FROM NULLIF($3, '')::uuid`,
+			videoID, auth.UserIDFromContext(ctx), auth.OrgIDFromContext(ctx)).Scan(&status)
+		if err != nil || status != "deleted" {
+			httputil.WriteError(w, http.StatusNotFound, "upload not found")
+			return
+		}
+	}
+	w.WriteHeader(http.StatusNoContent)
+}

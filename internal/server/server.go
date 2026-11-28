@@ -479,6 +479,7 @@ func (s *Server) routes() {
 					r.Patch("/{id}", s.videoHandler.Update)
 				r.Post("/{id}/multipart/{role}/part", s.videoHandler.SignMultipartPart)
 				r.Post("/{id}/multipart/{role}/complete", s.videoHandler.CompleteMultipartObject)
+				r.Delete("/{id}/upload", s.videoHandler.AbortVideoUpload)
 					r.Delete("/{id}", s.videoHandler.Delete)
 					r.Post("/{id}/extend", s.videoHandler.Extend)
 					r.Post("/{id}/trim", s.videoHandler.Trim)

@@ -50,6 +50,9 @@ func PurgeOrphanedFiles(ctx context.Context, db database.DBTX, storage ObjectSto
 // cleanup sweep tries all of them again; deleting an object that is already
 // gone succeeds. Nil keys are skipped. #296.
 func purgeVideoObjects(ctx context.Context, db database.DBTX, storage ObjectStorage, videoID string, keys ...*string) error {
+	if err := purgeUploadPlans(ctx, db, storage, videoID); err != nil {
+		return err
+	}
 	var errs []error
 	for _, key := range keys {
 		if key == nil {
@@ -117,6 +120,7 @@ func StartCleanupLoop(ctx context.Context, db database.DBTX, storage ObjectStora
 			case <-ticker.C:
 				AbandonStaleUploads(ctx, db)
 				PurgeOrphanedFiles(ctx, db, storage)
+				purgeDetachedUploadPlans(ctx, db, storage)
 				DeleteRetiredObjects(ctx, db, storage)
 				RegenerateMissingThumbnails(ctx, db, storage)
 			}
