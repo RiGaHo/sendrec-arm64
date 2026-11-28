@@ -2,6 +2,45 @@
 
 SendRec is designed to run on a single server with Docker Compose. A small VPS (2 vCPU, 4 GB RAM) is enough.
 
+## Fork images and multipart
+
+The fork publishes AMD64 and ARM64 images to `ghcr.io/rigaho/sendrec-arm64`. Use a `sha-<full commit SHA>` tag or pin a digest for reproducible deployments. The moving `latest` tag tracks successful builds of the fork's `main`. CI uses the companion `ghcr.io/rigaho/sendrec-arm64-base` with content-keyed `base-*` tags. First publication may require enabling Actions in the fork and setting **each** package's visibility to public in its GitHub package settings. Verify both without registry credentials.
+
+Inspect the manifest and installed revision before switching the service.
+
+```bash
+docker buildx imagetools inspect ghcr.io/rigaho/sendrec-arm64:sha-<full-commit-sha>
+docker pull ghcr.io/rigaho/sendrec-arm64:sha-<full-commit-sha>
+docker image inspect ghcr.io/rigaho/sendrec-arm64:sha-<full-commit-sha> \
+  --format '{{.Os}}/{{.Architecture}} {{index .Config.Labels "org.opencontainers.image.revision"}} {{json .RepoDigests}}'
+```
+
+Replace the placeholder SHA before running the commands. Both Linux architectures should appear in the index. The revision label is a fork commit. A local source build uses `docker build .` with the internal runtime target; `docker build --target runtime-base .` builds just the base.
+
+The app runs as UID/GID `10001:10001` on port 8080. Mount writable disk-backed `/tmp` for FFmpeg when using a read-only root filesystem. FFmpeg can hold input, camera and output media at the same time. PostgreSQL 18 uses the image's versioned data layout under `/var/lib/postgresql`. Keep database and Garage metadata backed up consistently with the Garage object data. The browser still holds the recording as a complete Blob before uploading, so long recordings depend on browser memory.
+
+### Upload configuration
+
+- `UPLOAD_PART_SIZE_BYTES` defaults to `67108864` (64 MiB). Configure 5 MiB through 5 GiB. A multipart object may use up to 10,000 parts and the final part may be shorter. The configured part size therefore affects the largest representable object. [S3 multipart limits](https://docs.aws.amazon.com/AmazonS3/latest/userguide/qfacts.html)
+- The browser chooses single PUT or multipart independently for each object through the API. At or above the configured threshold it signs each part on demand. Older API clients keep their original single-PUT contract, so a large legacy request may hit the proxy limit.
+- Keep the part size below the effective proxy request limit. Cloudflare Free and Pro document a 100 MB request limit, and a zone may set a smaller value. Transfer timeouts, video terms, and caching still depend on the deployment. Preserve the original host, path, query and signed headers. Keep private signed responses out of public caches. [Cloudflare upload limits](https://developers.cloudflare.com/support/troubleshooting/http-status-codes/4xx-client-error/error-413/) · [Cloudflare connection limits](https://developers.cloudflare.com/fundamentals/reference/connection-limits/)
+- Use the public HTTPS S3 endpoint for browser URLs and the internal endpoint for app-to-storage traffic. For Garage set `AWS_REQUEST_CHECKSUM_CALCULATION=when_required` and `AWS_RESPONSE_CHECKSUM_VALIDATION=when_required`. The bucket should allow only intended origins for CORS and expose `ETag` for multipart PUT responses. Allow browser OPTIONS preflight and GET/HEAD including Range where required.
+- The existing `MAX_UPLOAD_BYTES` default is 500 MiB. Set it to `0` to disable the application check. For unlimited self-hosted recording duration use `MAX_VIDEO_DURATION_SECONDS=0`. Set `TRANSCRIPTION_ENABLED=false` to run without Whisper models.
+
+API clients can opt in with `"multipart": true` on either create endpoint. For each object, send a single PUT to its URL or use the returned part size to slice it sequentially. For example, sign part 1 with `POST /api/videos/<id>/multipart/main/part` and body `{"number":1}`. After all PUTs, send the ordered opaque ETags to `POST /api/videos/<id>/multipart/main/complete` in `{"etags":[...]}`. A separate camera uses role `webcam`. Finalize with `PATCH /api/videos/<id>` and body `{"status":"ready"}` after both objects are valid. Abandon a planned upload with `DELETE /api/videos/<id>/upload`. Unfinished uploads are subject to the existing 24-hour stale cleanup.
+
+Migration 72 adds persistent upload plans alongside existing videos. Before running its down migration, stop writes and abort outstanding multipart uploads. Dropping the table discards the identifiers required to resume cleanup. An older container image alone does not roll back a database migration.
+
+### Upstream maintenance
+
+Start from a clean `main`. Use `git fetch upstream --tags`, select and review a stable upstream release tag, and merge that tag into `main`. Resolve conflicts while preserving fork upload, image and CI behavior. Check all changed workflows for upstream registry, release and deployment jobs before pushing. Run the relevant tests and push regularly to `origin/main`. CI publishes only after passing the required checks. Before deployment, take a consistent backup and assess migrations. Then pull the selected image, replace the container with Compose, and confirm its digest, health, upload and playback.
+
+### Source and runtime components
+
+The modified application source and build recipe are available in the [fork repository](https://github.com/RiGaHo/sendrec-arm64) under AGPL-3.0. Use the image revision label to locate its source. Preserve the source link for users of a modified hosted instance, and make the matching source available if deploying local changes.
+
+The runtime image includes the SendRec license and the upstream notices for Whisper and RNNoise under `/usr/share/licenses`. Whisper is built from a fixed v1.8.3 commit with portable CPU settings. The RNNoise model is the historical Xiph model in FFmpeg's `arnndn` format, pinned to the model repository's initial commit. FFmpeg and its libraries are installed from Alpine. For redistribution, retain package notices and make the corresponding sources for GPL/LGPL components available, including Alpine's packaging patches and configuration. The installed package versions can be listed with `apk info -v`. [Alpine aports](https://gitlab.alpinelinux.org/alpine/aports) · [Whisper source](https://github.com/ggml-org/whisper.cpp) · [RNNoise model source](https://github.com/richardpl/arnndn-models)
+
 ## Quick start
 
 ```bash
@@ -342,7 +381,8 @@ Re-measure when you change resolution limits, enable transcription or noise redu
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `MAX_UPLOAD_BYTES` | Maximum upload size in bytes (applies to both recordings and file uploads) | `524288000` (500 MB) |
+| `MAX_UPLOAD_BYTES` | Maximum upload size in bytes (applies to both recordings and file uploads), `0` disables the app check | `524288000` (500 MiB) |
+| `UPLOAD_PART_SIZE_BYTES` | Multipart threshold and part size in bytes | `67108864` (64 MiB) |
 | `MAX_VIDEOS_PER_MONTH` | Maximum videos a user can create per month (recordings + uploads). Set to `0` for unlimited | `0` (unlimited); `25` when billing is configured |
 | `MAX_VIDEO_DURATION_SECONDS` | Maximum recording duration in seconds. Set to `0` for unlimited | `0` (unlimited); `300` (5 min) when billing is configured |
 | `MAX_PLAYLISTS` | Maximum playlists a free-tier user can create. Set to `0` for unlimited | `0` (unlimited); `3` when billing is configured |

@@ -5,6 +5,8 @@ Open-source async video messaging. Self-host it on your own infrastructure.
 ![SendRec — The async video platform built for Europe](.github/screenshots/landing-hero.png)
 <!-- TODO: Add animated demo GIF showing record → share → watch flow -->
 
+This is a modified fork of [SendRec](https://github.com/sendrec/sendrec) for Linux AMD64 and ARM64 self-hosting. The fork builds `ghcr.io/rigaho/sendrec-arm64` and `ghcr.io/rigaho/sendrec-arm64-base` and adds direct S3 multipart uploads for recordings, webcam overlays, and video files. See the [fork deployment and maintenance notes](SELF-HOSTING.md#fork-images-and-multipart).
+
 ## What is SendRec?
 
 SendRec is an open-source alternative to Loom that you self-host on your own infrastructure. Record your screen, share videos with your team, and keep full control of your data. GDPR native, runs anywhere Docker runs.

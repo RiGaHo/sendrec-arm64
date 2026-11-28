@@ -155,6 +155,9 @@ export function Login() {
               Don&apos;t have an account? <Link to={registerPath}>Sign up</Link>
             </>
           )}
+          <a className="auth-footer-link-block" href="https://github.com/RiGaHo/sendrec-arm64">
+            Source code for this SendRec fork
+          </a>
         </>
       }
     />

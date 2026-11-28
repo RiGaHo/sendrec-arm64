@@ -170,6 +170,10 @@ components:
       type: object
       required: [duration, fileSize]
       properties:
+        multipart:
+          type: boolean
+          default: false
+          description: Opt in to a per-object upload plan. Objects at or above the configured part size use multipart.
         title:
           type: string
           maxLength: 500
@@ -184,14 +188,23 @@ components:
           type: integer
           format: int64
           description: Webcam file size in bytes (optional)
+        contentType:
+          type: string
+          enum: [video/webm, video/mp4]
+          default: video/webm
+        webcamContentType:
+          type: string
+          enum: [video/webm, video/mp4]
+          default: video/webm
 
     CreateVideoResponse:
       type: object
-      required: [id, uploadUrl, shareToken]
+      required: [id, shareToken]
       properties:
         id:
           type: string
         uploadUrl:
+          description: Presigned single-PUT URL when the main object uses single PUT.
           type: string
           format: uri
         shareToken:
@@ -199,11 +212,23 @@ components:
         webcamUploadUrl:
           type: string
           format: uri
+        partSize:
+          type: integer
+          format: int64
+          description: Main-object multipart part size in bytes, present instead of uploadUrl.
+        webcamPartSize:
+          type: integer
+          format: int64
+          description: Webcam multipart part size in bytes, present instead of webcamUploadUrl.
 
     UploadVideoRequest:
       type: object
       required: [title, fileSize, contentType]
       properties:
+        multipart:
+          type: boolean
+          default: false
+          description: Opt in to a per-object upload plan. Objects at or above the configured part size use multipart.
         title:
           type: string
           maxLength: 500
@@ -218,15 +243,20 @@ components:
 
     UploadVideoResponse:
       type: object
-      required: [id, uploadUrl, shareToken]
+      required: [id, shareToken]
       properties:
         id:
           type: string
         uploadUrl:
+          description: Presigned single-PUT URL when the main object uses single PUT.
           type: string
           format: uri
         shareToken:
           type: string
+        partSize:
+          type: integer
+          format: int64
+          description: Main-object multipart part size in bytes, present instead of uploadUrl.
 
     VideoItem:
       type: object
@@ -2537,7 +2567,7 @@ paths:
     post:
       tags: [Videos]
       summary: Upload an existing video file
-      description: Creates a video record for an existing MP4 file and returns a presigned upload URL. Rate limited to 2 requests per second with a burst of 10.
+      description: Creates a video record for an existing MP4, WebM, or MOV file and returns a single-PUT URL or multipart plan. Rate limited to 2 requests per second with a burst of 10.
       operationId: uploadVideo
       security:
         - bearerAuth: []
@@ -2572,6 +2602,109 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/ErrorResponse"
+
+  /api/videos/{id}/multipart/{role}/part:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      - name: role
+        in: path
+        required: true
+        schema: {type: string, enum: [main, webcam]}
+    post:
+      tags: [Videos]
+      operationId: signMultipartPart
+      summary: Sign or re-sign a part for direct upload to object storage
+      description: The browser sends the exact planned bytes in a PUT to the returned URL. URLs expire after 30 minutes. The owner must use the same organization context as at creation.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [number]
+              properties:
+                number: {type: integer, minimum: 1, maximum: 10000}
+      responses:
+        "200":
+          description: Part signed
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [uploadUrl]
+                properties:
+                  uploadUrl: {type: string, format: uri}
+        "400": {description: Invalid part number or request}
+        "401": {description: Unauthorized}
+        "403": {description: Organization writer access required}
+        "404": {description: Upload unavailable in this context}
+        "409": {description: Upload already closed}
+        "500": {description: Database operation failed}
+        "502": {description: Storage operation failed}
+        "503": {description: Multipart service unavailable}
+
+  /api/videos/{id}/multipart/{role}/complete:
+    parameters:
+      - name: id
+        in: path
+        required: true
+        schema: {type: string, format: uuid}
+      - name: role
+        in: path
+        required: true
+        schema: {type: string, enum: [main, webcam]}
+    post:
+      tags: [Videos]
+      operationId: completeMultipartObject
+      summary: Complete and verify a single object
+      description: Send the opaque ETags from the part PUT responses in part-number order, including any quotes. After all planned objects are available, use the existing video status update to finalize the video.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [etags]
+              properties:
+                etags:
+                  type: array
+                  items: {type: string}
+      responses:
+        "204": {description: Stored object verified}
+        "400": {description: Invalid request or parts do not match the plan}
+        "401": {description: Unauthorized}
+        "403": {description: Organization writer access required}
+        "404": {description: Upload unavailable in this context}
+        "409": {description: Storage state could not be verified}
+        "500": {description: Database operation failed}
+        "503": {description: Multipart service unavailable}
+
+  /api/videos/{id}/upload:
+    delete:
+      tags: [Videos]
+      operationId: abortVideoUpload
+      summary: Abort an unfinished planned video upload
+      description: Retires both objects of a planned video and schedules storage cleanup.
+      security:
+        - bearerAuth: []
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: {type: string, format: uuid}
+      responses:
+        "204": {description: Upload retired}
+        "401": {description: Unauthorized}
+        "403": {description: Organization writer access required}
+        "404": {description: Unfinished upload unavailable in this context}
+        "500": {description: Database operation failed}
 
   /api/videos/limits:
     get:

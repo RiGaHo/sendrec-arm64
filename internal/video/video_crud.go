@@ -31,7 +31,7 @@ type createResponse struct {
 	PartSize        *int64 `json:"partSize,omitempty"`
 	WebcamPartSize  *int64 `json:"webcamPartSize,omitempty"`
 	ID              string `json:"id"`
-	UploadURL       string `json:"uploadUrl"`
+	UploadURL       string `json:"uploadUrl,omitempty"`
 	ShareToken      string `json:"shareToken"`
 	WebcamUploadURL string `json:"webcamUploadUrl,omitempty"`
 }
