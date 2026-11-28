@@ -36,6 +36,14 @@ test("Garage accepts browser multipart uploads with CORS and preserves the bytes
     }
 
     expect((await page.request.post(`${path}/part`, { headers, data: { number: 3 } })).status()).toBe(400);
+    // An upload with no session ID returns 409 after decoding the whole
+    // manifest. The legacy 64 KiB limit would reject this request first.
+    const maximumManifest = { etags: Array.from({length: 10_000}, (_, index) => `"test-etag-${index}"`) };
+    expect(Buffer.byteLength(JSON.stringify(maximumManifest))).toBeGreaterThan(64 * 1024);
+    expect((await page.request.post(`${path}/complete`, { headers, data: maximumManifest })).status()).toBe(409);
+    expect((await page.request.post(`${path}/part`, {
+      headers, data: { number: 1, ...maximumManifest },
+    })).status()).toBe(413);
     expect((await page.request.patch(videoAPI, { headers, data: { status: "ready" } })).status()).toBe(400);
 
     const etags: string[] = [];

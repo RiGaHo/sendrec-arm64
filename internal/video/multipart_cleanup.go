@@ -47,7 +47,8 @@ func purgeUploadPlans(ctx context.Context, db database.DBTX, objects ObjectStora
 }
 
 // Account deletion removes videos entirely. Keep their upload plans until
-// Garage confirms that there are no uncommitted parts for their allocated keys.
+// open sessions have been aborted and all allocated keys are durably queued
+// for deletion, including single PUTs and already completed multipart objects.
 func purgeDetachedUploadPlans(ctx context.Context, db database.DBTX, objects ObjectStorage) {
 	if _, ok := objects.(*storage.Storage); !ok {
 		return
@@ -82,8 +83,18 @@ func purgeDetachedUploadPlans(ctx context.Context, db database.DBTX, objects Obj
 			}
 			continue
 		}
-		if _, err := db.Exec(ctx, `DELETE FROM video_upload_objects WHERE video_id = $1`, id); err != nil {
-			slog.Error("cleanup: remove detached upload plan", "video_id", id, "error", err)
+		if _, err := db.Exec(ctx, `
+			WITH detached AS (
+			    DELETE FROM video_upload_objects o
+			    WHERE o.video_id = $1
+			      AND NOT EXISTS (SELECT 1 FROM videos v WHERE v.id = o.video_id)
+			    RETURNING object_key
+			)
+			INSERT INTO retired_objects (key, delete_after)
+			SELECT object_key, now() + INTERVAL '`+uploadURLGrace+`' FROM detached
+			ON CONFLICT (key) DO UPDATE
+			SET delete_after = GREATEST(retired_objects.delete_after, EXCLUDED.delete_after)`, id); err != nil {
+			slog.Error("cleanup: retire detached upload objects", "video_id", id, "error", err)
 		}
 	}
 }

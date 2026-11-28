@@ -15,6 +15,10 @@ import (
 	"github.com/sendrec/sendrec/internal/storage"
 )
 
+// MultipartCompleteBodyLimit accommodates 10,000 quoted S3 ETags while
+// bounding JSON allocation independently of ordinary video requests.
+const MultipartCompleteBodyLimit int64 = 2 * 1024 * 1024
+
 type multipartRequest struct {
 	Number int32    `json:"number"`
 	ETags  []string `json:"etags"`
@@ -39,6 +43,11 @@ func (h *Handler) handleMultipart(w http.ResponseWriter, r *http.Request, comple
 	}
 	var req multipartRequest
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			httputil.WriteError(w, http.StatusRequestEntityTooLarge, "upload request body is too large")
+			return
+		}
 		httputil.WriteError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}

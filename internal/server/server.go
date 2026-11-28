@@ -452,7 +452,11 @@ func (s *Server) routes() {
 		videoLimiter := ratelimit.NewLimiter(2, 10)
 		s.router.Route("/api/videos", func(r chi.Router) {
 			r.Use(videoLimiter.Middleware)
-			r.Use(maxBodySize(64 * 1024))
+			// The completion manifest can contain up to 10,000 ETags.
+			r.With(s.authHandler.Middleware, organization.Middleware(s.db), organization.RequireWriter,
+				maxBodySize(video.MultipartCompleteBodyLimit)).
+				Post("/{id}/multipart/{role}/complete", s.videoHandler.CompleteMultipartObject)
+			r = r.With(maxBodySize(64 * 1024))
 			// List accepts API key OR JWT
 			r.With(apiKeyOrJWTMiddleware(s.db, s.authHandler.Middleware), organization.Middleware(s.db)).Get("/", s.videoHandler.List)
 			// All other endpoints require JWT
@@ -477,9 +481,8 @@ func (s *Server) routes() {
 					r.Post("/batch/folder", s.videoHandler.BatchSetFolder)
 					r.Post("/batch/tags", s.videoHandler.BatchSetTags)
 					r.Patch("/{id}", s.videoHandler.Update)
-				r.Post("/{id}/multipart/{role}/part", s.videoHandler.SignMultipartPart)
-				r.Post("/{id}/multipart/{role}/complete", s.videoHandler.CompleteMultipartObject)
-				r.Delete("/{id}/upload", s.videoHandler.AbortVideoUpload)
+					r.Post("/{id}/multipart/{role}/part", s.videoHandler.SignMultipartPart)
+					r.Delete("/{id}/upload", s.videoHandler.AbortVideoUpload)
 					r.Delete("/{id}", s.videoHandler.Delete)
 					r.Post("/{id}/extend", s.videoHandler.Extend)
 					r.Post("/{id}/trim", s.videoHandler.Trim)
