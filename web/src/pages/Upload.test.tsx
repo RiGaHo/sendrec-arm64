@@ -188,6 +188,7 @@ describe("Upload", () => {
         title: "demo",
         fileSize: 2048,
         contentType: "video/mp4",
+        multipart: true,
       }),
     });
   });

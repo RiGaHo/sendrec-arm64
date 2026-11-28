@@ -1,44 +1,16 @@
 import { useEffect, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import { apiFetch } from "../api/client";
+import { abortVideoUpload, uploadVideoObject, type VideoUploadPlan } from "../api/videoUpload";
+import { useVideoUpload } from "../api/useVideoUpload";
 import { CameraRecorder } from "../components/CameraRecorder";
 import { Recorder } from "../components/Recorder";
 import { type RecordingMode, RecordingModePicker, readRecordingMode, saveRecordingMode } from "../components/RecordingModePicker";
 import { LimitsResponse } from "../types/limits";
 import { Upload } from "./Upload";
 
-interface CreateVideoResponse {
-  id: string;
-  uploadUrl: string;
-  shareToken: string;
-  webcamUploadUrl?: string;
-}
-
-function uploadWithProgress(
-  url: string,
-  blob: Blob,
-  contentType: string,
-  onProgress: (pct: number) => void
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("PUT", url);
-    xhr.setRequestHeader("Content-Type", contentType);
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable) {
-        onProgress(Math.round((e.loaded / e.total) * 100));
-      }
-    };
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) resolve();
-      else reject(new Error("Upload failed"));
-    };
-    xhr.onerror = () => reject(new Error("Upload failed"));
-    xhr.send(blob);
-  });
-}
-
 export function Record() {
+  const transfer = useVideoUpload();
   const [searchParams] = useSearchParams();
   const [tab, setTab] = useState<"record" | "upload">(() =>
     searchParams.get("tab") === "upload" ? "upload" : "record"
@@ -73,6 +45,7 @@ export function Record() {
   }, []);
 
   async function handleRecordingComplete(blob: Blob, duration: number, webcamBlob?: Blob) {
+    const signal = transfer.start();
     setUploading(true);
     setError(null);
     let videoId: string | null = null;
@@ -83,13 +56,13 @@ export function Record() {
       const title = `Recording ${now.toLocaleDateString("en-GB")} ${now.toLocaleTimeString("en-GB")}`;
 
       const contentType = blob.type || "video/webm";
-      const createBody: Record<string, unknown> = { title, duration, fileSize: blob.size, contentType };
+      const createBody: Record<string, unknown> = { title, duration, fileSize: blob.size, contentType, multipart: true };
       if (webcamBlob) {
         createBody.webcamFileSize = webcamBlob.size;
         createBody.webcamContentType = webcamBlob.type || "video/webm";
       }
 
-      const result = await apiFetch<CreateVideoResponse>("/api/videos", {
+      const result = await apiFetch<VideoUploadPlan>("/api/videos", {
         method: "POST",
         body: JSON.stringify(createBody),
       });
@@ -102,14 +75,15 @@ export function Record() {
 
       setUploadStep("Uploading recording...");
       setUploadPercent(0);
-      await uploadWithProgress(result.uploadUrl, blob, contentType, setUploadPercent);
+      await uploadVideoObject(result, "main", blob, contentType, setUploadPercent, signal, transfer.retryPart);
 
-      if (webcamBlob && result.webcamUploadUrl) {
+      if (webcamBlob) {
         setUploadStep("Uploading camera...");
         setUploadPercent(0);
-        await uploadWithProgress(result.webcamUploadUrl, webcamBlob, webcamBlob.type || "video/webm", setUploadPercent);
+        await uploadVideoObject(result, "webcam", webcamBlob, webcamBlob.type || "video/webm", setUploadPercent, signal, transfer.retryPart);
       }
 
+      signal.throwIfAborted();
       setUploadStep("Finalizing...");
       await apiFetch(`/api/videos/${result.id}`, {
         method: "PATCH",
@@ -118,11 +92,11 @@ export function Record() {
 
       setRecordedVideoId(result.id);
       setShareUrl(`${window.location.origin}/watch/${result.shareToken}`);
-      setStillProcessing(Boolean(webcamBlob && result.webcamUploadUrl));
+      setStillProcessing(Boolean(webcamBlob));
       setFailedTake(null);
     } catch (err) {
       if (videoId) {
-        apiFetch(`/api/videos/${videoId}`, { method: "DELETE" }).catch(() => {});
+        void abortVideoUpload(videoId).catch(() => {});
       }
       setFailedTake({ blob, duration, webcamBlob });
       setError(err instanceof Error ? err.message : "Upload failed");
@@ -212,6 +186,13 @@ export function Record() {
       <div className="page-container page-container--centered">
         <div style={{ textAlign: "center" }}>
           <p className="max-duration-label" style={{ marginBottom: 8 }}>{uploadStep || "Uploading..."}</p>
+          {transfer.partError && (
+            <div role="alert">
+              <p>{transfer.partError.message}</p>
+              <button type="button" onClick={transfer.retry}>Retry part</button>
+            </div>
+          )}
+          {uploadStep !== "Finalizing..." && <button type="button" onClick={transfer.cancel}>Cancel upload</button>}
           {uploadStep.includes("Uploading") && (
             <>
               <div className="upload-progress-bar">

@@ -1,13 +1,9 @@
 import { useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { apiFetch } from "../api/client";
+import { abortVideoUpload, uploadVideoObject, type VideoUploadPlan } from "../api/videoUpload";
+import { useVideoUpload } from "../api/useVideoUpload";
 import { LimitsResponse } from "../types/limits";
-
-interface UploadResponse {
-  id: string;
-  uploadUrl: string;
-  shareToken: string;
-}
 
 interface FileEntry {
   file: File;
@@ -24,6 +20,7 @@ const MAX_FILES = 10;
 const SUPPORTED_TYPES = ["video/mp4", "video/webm", "video/quicktime"];
 
 export function Upload() {
+  const transfer = useVideoUpload();
   const [files, setFiles] = useState<FileEntry[]>([]);
   const [uploading, setUploading] = useState(false);
   const [currentFileIndex, setCurrentFileIndex] = useState(0);
@@ -137,13 +134,14 @@ export function Upload() {
       // If limits check fails, proceed and let backend enforce
     }
 
+    const signal = transfer.start();
     setUploading(true);
     setCurrentFileIndex(0);
     setProgress(0);
 
     const uploadResults: UploadResult[] = [];
 
-    for (let i = 0; i < files.length; i++) {
+    for (let i = 0; i < files.length && !signal.aborted; i++) {
       setCurrentFileIndex(i);
       setProgress(0);
       const entry = files[i];
@@ -159,12 +157,13 @@ export function Upload() {
 
         setProgress(10);
 
-        const result = await apiFetch<UploadResponse>("/api/videos/upload", {
+        const result = await apiFetch<VideoUploadPlan>("/api/videos/upload", {
           method: "POST",
           body: JSON.stringify({
             title: entry.title || entry.file.name.replace(/\.[^.]+$/, ""),
             fileSize: entry.file.size,
             contentType: fileContentType,
+            multipart: true,
           }),
         });
 
@@ -175,22 +174,9 @@ export function Upload() {
         videoId = result.id;
         setProgress(20);
 
-        await new Promise<void>((resolve, reject) => {
-          const xhr = new XMLHttpRequest();
-          xhr.open("PUT", result.uploadUrl);
-          xhr.setRequestHeader("Content-Type", fileContentType);
-          xhr.upload.onprogress = (e) => {
-            if (e.lengthComputable) {
-              setProgress(20 + Math.round((e.loaded / e.total) * 60));
-            }
-          };
-          xhr.onload = () =>
-            xhr.status >= 200 && xhr.status < 300
-              ? resolve()
-              : reject(new Error("Upload failed"));
-          xhr.onerror = () => reject(new Error("Upload failed"));
-          xhr.send(entry.file);
-        });
+        await uploadVideoObject(result, "main", entry.file, fileContentType,
+          (percent) => setProgress(20 + Math.round(percent * 0.6)), signal, transfer.retryPart);
+        signal.throwIfAborted();
 
         await apiFetch(`/api/videos/${result.id}`, {
           method: "PATCH",
@@ -204,7 +190,7 @@ export function Upload() {
         });
       } catch (err) {
         if (videoId) {
-          apiFetch(`/api/videos/${videoId}`, { method: "DELETE" }).catch(() => {});
+          void abortVideoUpload(videoId).catch(() => {});
         }
         uploadResults.push({
           fileName: entry.file.name,
@@ -274,6 +260,13 @@ export function Upload() {
             <p className="upload-status-title">
               Uploading {currentFileIndex + 1} of {files.length}...
             </p>
+            {transfer.partError && (
+              <div role="alert">
+                <p>{transfer.partError.message}</p>
+                <button type="button" onClick={transfer.retry}>Retry part</button>
+              </div>
+            )}
+            <button type="button" onClick={transfer.cancel}>Cancel upload</button>
             <p className="upload-status-subtitle">
               {currentFile?.file.name}
             </p>

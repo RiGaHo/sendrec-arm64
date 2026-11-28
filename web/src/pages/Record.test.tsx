@@ -839,7 +839,7 @@ describe("Record", () => {
     // Verify DELETE was called for cleanup
     const deleteCall = mockApiFetch.mock.calls.find(
       (call: unknown[]) =>
-        call[0] === "/api/videos/video-cleanup" &&
+        call[0] === "/api/videos/video-cleanup/upload" &&
         (call[1] as { method: string })?.method === "DELETE"
     );
     expect(deleteCall).toBeDefined();
