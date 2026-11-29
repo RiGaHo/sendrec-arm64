@@ -17,7 +17,7 @@ docker image inspect ghcr.io/rigaho/sendrec-arm64:sha-<full-commit-sha> \
 
 Replace the placeholder SHA before running the commands. Both Linux architectures should appear in the index. The revision label is a fork commit. A local source build uses `docker build .` with the internal runtime target; `docker build --target runtime-base .` builds just the base.
 
-The app runs as UID/GID `10001:10001` on port 8080. Mount writable disk-backed `/tmp` for FFmpeg when using a read-only root filesystem. FFmpeg can hold input, camera and output media at the same time. PostgreSQL 18 uses the image's versioned data layout under `/var/lib/postgresql`. Keep database and Garage metadata backed up consistently with the Garage object data. The browser still holds the recording as a complete Blob before uploading, so long recordings depend on browser memory.
+The app runs as UID/GID `10001:10001` on port 8080. Mount writable disk-backed `/tmp` for FFmpeg when using a read-only root filesystem. FFmpeg can hold input, camera and output media at the same time. The Compose examples in this guide mount PostgreSQL 18 storage at `/var/lib/postgresql`, using the image's default versioned data directory. The repository's `docker-compose.dev.yml` instead explicitly sets `PGDATA=/var/lib/postgresql/data/pgdata` within its `/var/lib/postgresql/data` mount; preserve that pairing for existing development volumes. Keep database and Garage metadata backed up consistently with the Garage object data. The browser still holds the recording as a complete Blob before uploading, so long recordings depend on browser memory.
 
 ### Upload configuration
 
@@ -46,8 +46,8 @@ The runtime image includes the SendRec license and the upstream notices for Whis
 ## Quick start
 
 ```bash
-git clone https://github.com/sendrec/sendrec.git
-cd sendrec
+git clone https://github.com/RiGaHo/sendrec-arm64.git
+cd sendrec-arm64
 cp .env.example .env
 docker compose -f docker-compose.dev.yml up --build
 ```
@@ -74,6 +74,9 @@ Create a deployment-specific values file (for example `values-prod.yaml`) and ke
 
 ```yaml
 sendrec:
+  image:
+    repository: ghcr.io/rigaho/sendrec-arm64
+    tag: latest
   env:
     baseUrl: "https://sendrec.yourdomain.com"
     s3Endpoint: "https://s3.amazonaws.com"
@@ -146,11 +149,11 @@ SendRec builds to a single executable with the React frontend, database migratio
 - `ffmpeg` and `ffprobe` on `PATH`, for probing, thumbnails, transcoding and edits (the Docker image ships them);
 - for local transcription only, `whisper-cli` on `PATH` and a model at `WHISPER_MODEL_PATH` (see [Enabling transcription](#enabling-transcription)).
 
-Releases publish container images, not binaries, so build it from source. This needs Go and pnpm:
+The fork CI publishes container images, not binaries, so build the standalone binary from source. This needs Go and pnpm:
 
 ```bash
-git clone https://github.com/sendrec/sendrec.git
-cd sendrec
+git clone https://github.com/RiGaHo/sendrec-arm64.git
+cd sendrec-arm64
 make build   # builds the frontend, then the Go binary at bin/sendrec
 ```
 
@@ -203,7 +206,7 @@ Next, create `docker-compose.yml`. The `S3_ACCESS_KEY` and `S3_SECRET_KEY` place
 # docker-compose.yml
 services:
   sendrec:
-    image: ghcr.io/sendrec/sendrec:latest
+    image: ghcr.io/rigaho/sendrec-arm64:latest
     restart: unless-stopped
     ports:
       - "127.0.0.1:8080:8080"  # reached through your reverse proxy
@@ -638,7 +641,7 @@ Workspace SSO refuses OIDC issuers and SAML metadata URLs that resolve to loopba
 
 Video recordings and file uploads use presigned S3 URLs. The app generates these URLs using `S3_PUBLIC_ENDPOINT` so the browser can upload directly to storage (MP4, WebM, and MOV files are supported).
 
-- **In development:** Garage is exposed on `localhost:3900`, no `S3_PUBLIC_ENDPOINT` needed
+- **In development with `docker-compose.dev.yml`:** Garage is exposed on `localhost:3900`; Compose sets `S3_PUBLIC_ENDPOINT=http://localhost:3900` by default while the app uses `S3_ENDPOINT=http://garage:3900` internally
 - **In production:** Garage typically runs behind a reverse proxy. `S3_ENDPOINT` points to the internal Docker hostname (`http://garage:3900`), but browsers can't reach that. Set `S3_PUBLIC_ENDPOINT` to the external URL (e.g. `https://storage.example.com`) so presigned URLs work
 
 ## Using other S3-compatible storage
@@ -654,7 +657,7 @@ When using a managed S3 provider, you don't need the `garage` service in your Do
 
 ## Removing usage limits
 
-By default, SendRec enforces free tier limits (25 videos/month, 5 min max duration, 3 playlists, 1 workspace). For self-hosted instances, disable them:
+Without billing configured, monthly video, recording duration, playlist, and workspace limits default to unlimited. With billing configured, the free-tier defaults are 25 videos/month, 5 minutes per recording, 3 playlists, and 1 workspace. To explicitly disable these limits for self-hosting:
 
 ```yaml
 environment:
@@ -698,15 +701,15 @@ docker compose up -d sendrec
 
 Database migrations run automatically on startup — no manual steps needed. The app checks for pending migrations and applies them before accepting requests.
 
-To pin a specific version instead of `latest`:
+To pin a published fork build instead of `latest`, replace the placeholder with its full commit SHA (or pin its digest):
 
 ```yaml
 services:
   sendrec:
-    image: ghcr.io/sendrec/sendrec:v1.70.0
+    image: ghcr.io/rigaho/sendrec-arm64:sha-<full-commit-sha>
 ```
 
-Check the [releases page](https://github.com/sendrec/sendrec/releases) for available versions and changelogs.
+See [fork images and multipart](#fork-images-and-multipart) for image verification. The [upstream releases page](https://github.com/sendrec/sendrec/releases) provides upstream changelogs; upstream version tags are not fork image tags.
 
 **Backup first.** Before major updates, back up your PostgreSQL database:
 

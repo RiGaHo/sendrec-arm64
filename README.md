@@ -5,7 +5,16 @@ Open-source async video messaging. Self-host it on your own infrastructure.
 ![SendRec — The async video platform built for Europe](.github/screenshots/landing-hero.png)
 <!-- TODO: Add animated demo GIF showing record → share → watch flow -->
 
-This is a modified fork of [SendRec](https://github.com/sendrec/sendrec) for Linux AMD64 and ARM64 self-hosting. The fork builds `ghcr.io/rigaho/sendrec-arm64` and `ghcr.io/rigaho/sendrec-arm64-base` and adds direct S3 multipart uploads for recordings, webcam overlays, and video files. See the [fork deployment and maintenance notes](SELF-HOSTING.md#fork-images-and-multipart).
+This is [RiGaHo/sendrec-arm64](https://github.com/RiGaHo/sendrec-arm64), a modified fork of [SendRec](https://github.com/sendrec/sendrec) for self-hosting.
+
+## Fork highlights
+
+- **AMD64 and ARM64:** Linux container images support both architectures, including 64-bit Raspberry Pi systems.
+- **Automated multiarch publication:** GitHub Actions builds on native AMD64 and ARM64 runners and publishes multiarch manifests to GHCR after the required checks pass on eligible pushes to `main`. The application image is `ghcr.io/rigaho/sendrec-arm64`; CI also maintains `ghcr.io/rigaho/sendrec-arm64-base`. Use `latest` or a published `sha-<full commit SHA>` tag; pin a digest for reproducible deployments.
+- **Large uploads behind Cloudflare:** direct S3 multipart uploads split recordings, separate webcam files, and uploaded videos into smaller requests. Keep each part below the effective proxy request limit; smaller objects use a single PUT.
+- **Configurable limits:** `MAX_UPLOAD_BYTES` controls the application upload limit (default 500 MiB; `0` disables the check). `UPLOAD_PART_SIZE_BYTES` controls the multipart threshold and block size (default 64 MiB). Proxy and storage limits still apply.
+
+See the [fork deployment notes](SELF-HOSTING.md#fork-images-and-multipart) and [upload configuration](SELF-HOSTING.md#upload-configuration) for supported block sizes, S3/CORS setup, image pinning, and maintenance.
 
 ## What is SendRec?
 
@@ -87,18 +96,26 @@ Per-video analytics with view counts, completion funnel (25/50/75/100%), and CTA
 
 ### Docker Compose
 
-Create a `docker-compose.yml` and run `docker compose up -d`:
+The example below uses the fork image and an **existing S3-compatible bucket**. Replace the storage placeholders and credentials before running `docker compose up -d`. For a complete setup including Garage, use the [production setup](SELF-HOSTING.md#production-setup). Create `docker-compose.yml`:
 
 ```yaml
 services:
   sendrec:
-    image: ghcr.io/sendrec/sendrec:latest
+    image: ghcr.io/rigaho/sendrec-arm64:latest
     ports:
       - "8080:8080"
     environment:
       - DATABASE_URL=postgres://sendrec:secret@postgres:5432/sendrec?sslmode=disable
       - JWT_SECRET=change-me-to-a-long-random-string
       - BASE_URL=http://localhost:8080
+      - S3_ENDPOINT=https://storage.example.com
+      - S3_PUBLIC_ENDPOINT=https://storage.example.com
+      - S3_BUCKET=recordings
+      - S3_REGION=eu-central-1
+      - S3_ACCESS_KEY=your-access-key
+      - S3_SECRET_KEY=your-secret-key
+      - AWS_REQUEST_CHECKSUM_CALCULATION=when_required
+      - AWS_RESPONSE_CHECKSUM_VALIDATION=when_required
     depends_on:
       postgres:
         condition: service_healthy
@@ -109,7 +126,7 @@ services:
       POSTGRES_PASSWORD: secret
       POSTGRES_DB: sendrec
     volumes:
-      - db-data:/var/lib/postgresql/data
+      - db-data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sendrec"]
       interval: 5s
@@ -118,6 +135,8 @@ services:
 volumes:
   db-data:
 ```
+
+The storage endpoint must be reachable from both the app and browser, with bucket CORS configured as described in [upload configuration](SELF-HOSTING.md#upload-configuration). The PostgreSQL 18 volume mounts at `/var/lib/postgresql` for its versioned data directory.
 
 Open http://localhost:8080, register an account, and start recording.
 
@@ -131,6 +150,9 @@ Create your own values file such as `values-prod.yaml` and keep environment-spec
 
 ```yaml
 sendrec:
+  image:
+    repository: ghcr.io/rigaho/sendrec-arm64
+    tag: latest
   env:
     baseUrl: "https://sendrec.yourdomain.com"
     s3Endpoint: "https://s3.amazonaws.com"
@@ -183,13 +205,15 @@ For production setup details such as reverse proxying, object storage, and opera
 
 ### One-Click Deploy
 
+The following template is provided by upstream; it is not a deployment of this fork.
+
 [![Deploy on Railway](https://railway.com/button.svg)](https://railway.com/template/sendrec)
 
 ### From Source
 
 ```bash
-git clone https://github.com/sendrec/sendrec.git
-cd sendrec
+git clone https://github.com/RiGaHo/sendrec-arm64.git
+cd sendrec-arm64
 cp .env.example .env
 docker compose -f docker-compose.dev.yml up --build
 ```
@@ -231,7 +255,7 @@ Single Go binary that:
 - Renders server-side watch pages with OpenGraph tags, Twitter Cards, and JSON-LD (`/watch/:token`)
 - Runs database migrations on startup
 
-Video recordings happen entirely in the browser using `getDisplayMedia` + `MediaRecorder`. The recorder prefers MP4 (native in Chrome 130+ and Safari) with automatic fallback to WebM for Firefox and older browsers. Users can also upload existing video files (MP4, WebM, MOV) via drag-and-drop. Files upload directly to S3 via presigned URLs — the server never touches video bytes.
+Video recordings happen entirely in the browser using `getDisplayMedia` + `MediaRecorder`. The recorder prefers MP4 (native in Chrome 130+ and Safari) with automatic fallback to WebM for Firefox and older browsers. Users can also upload existing video files (MP4, WebM, MOV) via drag-and-drop. Files upload directly from the browser to S3 via presigned URLs, using single PUT or multipart uploads. The server subsequently reads media for processing, including FFmpeg webcam composition, thumbnails, and transcoding.
 
 After upload, the server generates a thumbnail with ffmpeg and enqueues the video for transcription. The transcription provider is selectable via `TRANSCRIPTION_PROVIDER`: local [whisper.cpp](https://github.com/ggerganov/whisper.cpp) (default), any OpenAI-compatible Whisper API, or Deepgram. WebM recordings are automatically transcoded to MP4 for universal playback. Uploaded MP4s are normalized with iOS-safe encoding flags when needed. Transcripts are stored as VTT subtitles and a clickable segment panel on the watch page. Transcription is optional — if `TRANSCRIPTION_ENABLED=false`, it is silently skipped.
 
@@ -247,6 +271,22 @@ SendRec can run either on a single server with Docker Compose or on Kubernetes w
 - Removing usage limits
 - Updating and backups
 
+## Practical deployment validation
+
+The fork was successfully tested on a **Raspberry Pi 5 with 4 GB RAM**, using Docker Compose under OpenMediaVault, PostgreSQL 18, Garage 2.2.0, Traefik, and Cloudflare Tunnel, with non-privileged container processes.
+
+Confirmed functional checks:
+
+- Screen recording with webcam and microphone for over six minutes, followed by server-side FFmpeg video composition without hardware acceleration; composition took about eleven minutes.
+- Multipart upload of a 74.70 MB webcam file in two parts.
+- Direct multipart upload of a single 149.5 MB video through Cloudflare in three parts with a configured block size of 64 MiB; successful playback of the full 38:17-minute video, with complete, error-free picture and audio.
+- Public share links accessible without a user account, and server-side disabling of public registration.
+- Deletion through the application, including confirmed deletion of the S3 object.
+
+During video composition, observed samples showed approximately **1.1 GiB of system RAM used and 2.6 GiB available**, SendRec CPU usage of approximately **247% across four CPU cores**, and a CPU temperature of **45.7 °C**. No thermal throttling or undervoltage was detected, and the application remained reachable and responsive. These are observations from this deployment, not guaranteed performance figures or a comprehensive benchmark. See [Sizing the container](SELF-HOSTING.md#sizing-the-container) for workload-specific sizing guidance.
+
+Garage's automatic physical storage reclamation after object deletion and automatic container startup after a host reboot have **not yet been conclusively verified**.
+
 ## API Documentation
 
 Interactive API reference is available at `/api/docs` when running your instance (powered by [Scalar](https://github.com/scalar/scalar)). The raw OpenAPI 3.0 spec is at `/api/docs/openapi.yaml`.
@@ -258,6 +298,7 @@ SendRec is licensed under the [GNU Affero General Public License v3.0](LICENSE).
 ## Links
 
 - **Self-Hosting Guide:** [SELF-HOSTING.md](SELF-HOSTING.md)
-- **Changelog:** [GitHub Releases](https://github.com/sendrec/sendrec/releases)
+- **Fork source:** [RiGaHo/sendrec-arm64](https://github.com/RiGaHo/sendrec-arm64)
+- **Upstream changelog:** [GitHub Releases](https://github.com/sendrec/sendrec/releases)
 - **Website:** [sendrec.eu](https://sendrec.eu)
 - **Email:** hello@sendrec.eu
